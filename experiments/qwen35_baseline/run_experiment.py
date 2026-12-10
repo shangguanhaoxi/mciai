@@ -99,7 +99,7 @@ def aggregate_cv(seed: int, expected_case_count: int) -> Path:
     class_frames = []
     joint_frames = []
     for fold in range(5):
-        run_id = f"qwen35_lora_seed{seed}_fold{fold}"
+        run_id = f"qwen35_lora_v2_seed{seed}_fold{fold}"
         evaluation = EXPERIMENT_ROOT / run_id / "evaluation"
         class_file = evaluation / "classification_predictions.csv"
         if not class_file.is_file():
@@ -138,7 +138,7 @@ def aggregate_cv(seed: int, expected_case_count: int) -> Path:
         "note": "病例级 pooled 五折结果；患者级分组，所有病例恰好作为测试集一次。",
     }
 
-    output = EXPERIMENT_ROOT / f"cross_validation_seed{seed}"
+    output = EXPERIMENT_ROOT / f"cross_validation_v2_seed{seed}"
     output.mkdir(parents=True, exist_ok=True)
     combined.to_csv(output / "classification_predictions.csv", index=False, encoding="utf-8-sig")
     pd.DataFrame(matrix, index=[f"true_{x}" for x in codes], columns=[f"pred_{x}" for x in codes]).to_csv(
@@ -149,17 +149,23 @@ def aggregate_cv(seed: int, expected_case_count: int) -> Path:
 
     if joint_frames:
         joint = pd.concat(joint_frames, ignore_index=True)
+        if joint["case_id"].duplicated().any():
+            raise RuntimeError("五折联合生成预测中出现重复病例。")
+        if len(joint) != expected_case_count:
+            raise RuntimeError(
+                f"五折联合生成预测未覆盖全部 {expected_case_count} 例：当前 {len(joint)} 例。"
+            )
         joint.to_csv(output / "joint_predictions.csv", index=False, encoding="utf-8-sig")
         rouge = pd.to_numeric(joint["report_rouge_l_char"], errors="coerce").dropna()
         joint_summary = {
-            "eligible_case_count": len(joint),
+            "test_case_count": len(joint),
             "char_rouge_l_mean": float(rouge.mean()) if len(rouge) else None,
             "joint_json_parse_rate": float(
                 joint["json_parse_success"].map(
                     lambda value: str(value).strip().lower() in {"true", "1", "yes"}
                 ).mean()
             ),
-            "note": "仅包含 Manifest 中 needs_manual_check=False 的病例。",
+            "note": "全部病例均参与联合生成；五折测试预测中每例恰好出现一次。",
         }
         write_json(output / "report_metrics.json", joint_summary)
         summary["report_generation"] = joint_summary
@@ -211,7 +217,7 @@ def main() -> None:
 
         folds = list(range(5)) if args.all_folds else [args.fold]
         for fold in folds:
-            run_id = f"qwen35_lora_seed{args.seed}_fold{fold}"
+            run_id = f"qwen35_lora_v2_seed{args.seed}_fold{fold}"
             run_command([
                 sys.executable, str(HERE / "train.py"),
                 "--model-dir", str(MODEL_LOCAL),
