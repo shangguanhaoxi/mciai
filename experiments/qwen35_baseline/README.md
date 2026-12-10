@@ -119,6 +119,8 @@ run_experiment.py 会自动挂载 Google Drive。首次运行会将 Drive 中约
 
 等待命令正常结束后，再在 Colab 界面断开 Runtime。
 
+如果数据源发生更新，需要重新扫描图像并重建 Manifest，可加 --rebuild-manifest。默认复用已验证的 Manifest，避免每次启动都重复扫描。
+
 ### 6.3 运行完整五折
 
 单折流程确认正常后：
