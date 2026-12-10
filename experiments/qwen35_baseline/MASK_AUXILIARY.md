@@ -33,7 +33,7 @@ The current dataset's segmentation files are single-slice NRRD labelmaps with an
 - non-empty, non-all-foreground binary labels;
 - presence of the mask file for every training case.
 
-The alignment was visually checked on the real Drive files for case 110108. This does not replace a multi-case annotation QC audit; before a full five-fold run, inspect overlays from several cases and confirm that the same coordinate convention holds throughout the dataset.
+Five real Drive masks (110108, 115155, 116519, 120014, and 128071-1) were inspected: all use unsigned-char, gzip, sizes 224 224 1, and the same positive x/y space directions. Image-mask overlays were visually checked for cases 110108 and 128071-1. This is a useful spot check, not a complete annotation QC audit; review a broader sample of overlays before treating the masks as uniformly aligned across all 392 cases.
 
 ## Training-only boundary
 
