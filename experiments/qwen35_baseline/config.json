@@ -22,6 +22,7 @@
   "data": {
     "case_count": 392,
     "unique_patient_count": 383,
+    "gland_case_counts": {"PG": 315, "SMG": 77},
     "report_manual_check_count": 72,
     "report_training_count": 320,
     "patient_group_key": "匿名患者编号"
