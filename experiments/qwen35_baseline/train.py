@@ -71,7 +71,6 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--lora-dropout", type=float, default=0.1)
     parser.add_argument("--max-train-examples", type=int, default=0, help="仅用于小规模冒烟测试；0 表示不限制。")
     parser.add_argument("--no-class-balanced-sampling", action="store_true")
-    parser.add_argument("--overwrite-run-metadata", action="store_true")
     return parser.parse_args()
 
 
