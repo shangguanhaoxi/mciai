@@ -1,222 +1,245 @@
-# Qwen3.5-9B Baseline（Colab A100 40GB）
+# Qwen3.5-9B 多模态 LoRA Baseline
 
-本目录用于 MCIAI 第一阶段 Qwen3.5-9B 多模态 LoRA Baseline。当前包含模型预检和 Drive 持久化模块；正式训练与评估脚本仍需根据最终数据清单和五分类标签映射实现。
+本目录提供一套可在 Google Colab A100 40GB 上运行的首版多模态 SFT 实验流程，包括病例 Manifest、五分类标签映射、患者级五折划分、LoRA 训练、分类/报告评估和 Google Drive 自动持久化。
 
-## 当前实验设定
+## 1. 数据核查结论
 
-- 模型：Qwen/Qwen3.5-9B（Post-trained / Instruct）
-- GPU：Google Colab A100 40GB
-- 精度：BF16，非量化
-- 微调：LoRA，r=16、alpha=32、dropout=0.1
-- 视觉编码器：冻结
-- 分类：五分类；具体五个类别名称和标签编码必须由最终病例清单确认
-- Mask：不作为推理输入；仅在训练阶段作为辅助监督
-- 第一版不加入 ROSE、OT 或图模块
+数据来源均在 Google Drive 的 data/ 目录中：
 
-## GitHub 文件
+- 病理资料.xlsx，Sheet：匹配结果（392条）
+- 门诊信息-gemini/outpatient_gemini_392.json
+- 超声报告文字版本-Gemini/ultrasound_cot_clean_392_v3.json
+- 重新标注_按编号整理/病例号/CDFI_*.png
 
-- preflight.py：检查 GPU、模型快照、模型加载、LoRA 注入和单图反向传播。
-- drive_sync.py：训练 Checkpoint、最终 Adapter、Processor、日志和测试结果同步到 Google Drive；支持从 Drive 恢复最近的完整 Checkpoint。
-- test_drive_sync.py：本地文件同步单元测试，不需要 GPU 或 Google Drive。
+已核对的源表关系：
 
-运行单元测试（在仓库根目录）：
+- 病理表、初诊 JSON、超声报告 JSON 各有 392 条记录。
+- 三份数据的 392 个病例编号完全一致，且当前顺序一致。
+- 图像根目录有 392 个病例文件夹，文件夹名称与病理表的 392 个病例编号完全匹配。
+- 392 条病例记录对应 383 个匿名患者；9 个患者有两条病例记录。
+- 数据划分使用 匿名患者编号 分组，不能按病例编号随机拆分。
+
+## 2. 五分类映射
+
+映射来自病理表实际出现的 病理亚型 字段，按固定顺序编码：
+
+| ID | 病理标签 | 中文名称 | 病例数 | 匿名患者数 |
+|---:|---|---|---:|---:|
+| 0 | ACC | 腺样囊性癌 | 17 | 17 |
+| 1 | BCA | 基底细胞腺瘤 | 34 | 33 |
+| 2 | MEC | 黏液表皮样癌 | 18 | 16 |
+| 3 | PA | 多形性腺瘤 | 259 | 254 |
+| 4 | Warthin | Warthin瘤（沃辛瘤） | 64 | 63 |
+| | **合计** | | **392** | **383** |
+
+当前病理表没有出现 Other malignant 或 Other benign。代码遇到未知病理标签会直接报错，不会自动并入“其他”。
+
+机器可读映射见 label_mapping.json。运行 build_manifest.py 后，也会在 Drive 的 Manifest 目录重新生成来源映射及计数。
+
+## 3. 训练任务与监督边界
+
+模型输入：
+
+1. 门诊初诊自然语言文本。
+2. 腺体部位（PG/SMG，显式输入）。
+3. 对应病例的 CDFI 超声图像。
+
+模型训练包含两个任务：
+
+- **分类任务：** 392 例全部参与，目标为 ACC/BCA/MEC/PA/Warthin 五分类。
+- **联合生成任务：** 仅使用 needs_manual_check=False 的 320 例，生成 cot_ultrasound_text 对应的超声描述、病理亚型和结构化影像证据摘要。
+
+72 条 needs_manual_check=True 的记录仍然参与分类训练，但不会作为报告/证据摘要的联合生成监督目标。
+
+evidence_summary 由现有 slots 字段构造，是结构化影像观察要点的弱监督目标，不是临床专家标注的病理因果推理。当前数据没有独立的医生判断依据标注，因此本版不能把模型生成的 evidence summary 评价为经过验证的临床解释。
+
+**Mask 的边界：** Manifest 会记录 .seg.nrrd 和 .nrrd 的路径及文件是否存在，但本版 SFT 不将 Mask 输入模型，也没有实现 Mask 与视觉 token 的空间对齐辅助损失。Mask 相关方法应在独立方法版本中实现和验证，不能把“记录 Mask 路径”误认为“已使用 Mask 监督”。
+
+## 4. 五折患者级划分
+
+build_manifest.py 使用 StratifiedGroupKFold(n_splits=5)：
+
+- 外层：每折约 20% 患者作为测试集。
+- 内层：在外层训练患者中再做患者级四折划分，取其中一折作为验证集。
+- 每个病例在五折中恰好作为测试病例一次。
+- 同一个 匿名患者编号 不会跨训练、验证和测试集合。
+
+默认 seed=42。splits.json 会保存每折的病例 ID 清单和样本数，便于复现实验。
+
+## 5. 文件说明
+
+| 文件 | 作用 |
+|---|---|
+| build_manifest.py | 读取病理/初诊/超声 JSON，核对病例关联，扫描全部图像目录，生成 Manifest、标签映射、审计摘要和五折划分 |
+| data_pipeline.py | Qwen3.5 图文对话、分类/联合任务目标、Assistant-only Loss mask、多模态 Collator |
+| train.py | BF16、语言模型 LoRA、类别逆平方根频率采样、验证、自动 Checkpoint 同步和断点恢复 |
+| evaluate.py | 分类、报告生成、影像证据摘要评估；保存预测和指标并同步 Drive |
+| run_experiment.py | Colab 一键入口：挂载 Drive、生成 Manifest、复制模型、预检、训练、测试、五折汇总、刷新并卸载 Drive |
+| drive_sync.py | Checkpoint、Adapter、Processor、日志和评估结果持久化 |
+| preflight.py | 模型快照、GPU、LoRA 注入和图文反向传播冒烟测试 |
+| test_data_pipeline.py | 五分类、证据字段和患者级分组划分单元测试 |
+| test_drive_sync.py | Drive 同步及恢复单元测试 |
+
+患者级 manifest.csv/jsonl、splits.json 和测试预测只写入 Google Drive，不提交 GitHub。
+
+## 6. Colab 一键运行
+
+### 6.1 准备 Runtime
+
+在 Colab 选择 A100 40GB Runtime。新建 Notebook 单元格执行：
 
 ~~~bash
-python -m unittest discover -s experiments/qwen35_baseline -p "test_*.py" -v
+!git clone https://github.com/shangguanhaoxi/mciai.git
+%cd mciai
+!pip install -r experiments/qwen35_baseline/requirements-colab.txt
 ~~~
-- requirements-colab.txt：Colab 环境依赖。
-- config.json：当前模型、路径和持久化设置。
 
-## Google Drive 目录约定
+run_experiment.py 会自动挂载 Google Drive。首次运行会将 Drive 中约 19.3 GB 的 Qwen3.5-9B 模型复制到 /content/models/Qwen3.5-9B；后续同一 Runtime 会复用本地副本。
+
+### 6.2 先运行一个 Fold
+
+建议第一次先跑 Fold 0：
+
+~~~bash
+!python experiments/qwen35_baseline/run_experiment.py --fold 0
+~~~
+
+一键流程会自动：
+
+1. 挂载 Drive 并检查数据路径。
+2. 运行 build_manifest.py（Manifest 不存在时自动生成）。
+3. 扫描全部 392 个病例目录，要求每例恰好有一个可读取的 CDFI_*.png。
+4. 检查 .seg.nrrd、.nrrd 是否存在并记录缺失情况。
+5. 复制模型到 Colab 本地磁盘。
+6. 运行 preflight.py。
+7. 训练 Fold 0。
+8. 评估 Fold 0。
+9. 同步 Adapter、Checkpoint、训练日志和测试结果。
+10. 刷新并卸载 Drive。
+
+等待命令正常结束后，再在 Colab 界面断开 Runtime。
+
+### 6.3 运行完整五折
+
+单折流程确认正常后：
+
+~~~bash
+!python experiments/qwen35_baseline/run_experiment.py --all-folds
+~~~
+
+五折按顺序执行，不并行占用 A100。全部完成后会在 Drive 生成 pooled 五折分类预测、混淆矩阵和汇总指标。
+
+### 6.4 小规模冒烟测试
+
+如果只想先确认数据加载和训练/生成链路，可以运行：
+
+~~~bash
+!python experiments/qwen35_baseline/run_experiment.py \
+  --fold 0 \
+  --max-train-examples 16 \
+  --eval-limit 4
+~~~
+
+这只用于检查程序能否运行，不能作为正式实验结果，也不会生成完整五折汇总。
+
+## 7. 默认训练配置
+
+- Base model：Qwen/Qwen3.5-9B Post-trained/Instruct。
+- Precision：BF16，不量化。
+- Vision encoder：冻结。
+- LoRA：r=16，alpha=32，dropout=0.1。
+- LoRA target：language_model 下的 nn.Linear，排除视觉模块和 lm_head。
+- Per-device batch size：1。
+- Gradient accumulation：8。
+- Epoch：3。
+- Learning rate：1e-4。
+- Optimizer：AdamW。
+- Scheduler：Cosine，warmup ratio=0.05。
+- Gradient checkpointing：开启。
+- Checkpoint：每 25 个 optimizer steps 保存并同步。
+- 本地保留最近 2 个 Checkpoint；Drive 保留最近 2 个及 best checkpoint。
+- 保存 Optimizer、Scheduler 和 RNG 状态，支持断点续训。
+
+以上是首轮可运行配置，不代表已经在 Colab A100 上完成实测。显存、吞吐和训练 loss 需要首轮 Runtime 运行后确认。
+
+## 8. 断点恢复与结果保存
+
+默认 run_id：
+
+qwen35_lora_seed42_fold0
+
+train.py 会先在 Drive 中查找最近一个完整同步的 Checkpoint，复制回 Colab 本地后传给 trainer.train(resume_from_checkpoint=...)。完整性标记和文件清单检查不通过的 Checkpoint 不会用于恢复。
+
+每折 Drive 输出：
 
 ~~~text
-/content/drive/MyDrive/data/
-├── Qwen3.5-9B/                       # 基座模型
-├── 重新标注_按编号整理/               # 图像及标注
-├── 门诊信息-gemini/
-├── 超声报告文字版本-Gemini/
-├── 病理资料.xlsx
-└── experiments/
-    └── qwen35_baseline/
-        └── <run_id>/
-            ├── checkpoints/
-            │   ├── checkpoint-50/
-            │   └── checkpoint-100/
-            ├── latest_checkpoint.json
-            ├── final_adapter/
-            ├── logs/
-            │   └── trainer_metrics.jsonl
-            ├── metadata/
-            │   ├── trainer_state.json
-            │   └── train_metrics.json
-            ├── evaluation/
-            │   ├── metrics.json
-            │   ├── predictions.csv
-            │   ├── classification_report.json
-            │   └── confusion_matrix.csv
-            └── _RUN_STATUS.json
+data/experiments/qwen35_baseline/
+├── data_manifest/
+│   ├── manifest.csv
+│   ├── manifest.jsonl
+│   ├── label_mapping.json
+│   ├── splits.json
+│   └── audit_summary.json
+├── qwen35_lora_seed42_fold0/
+│   ├── checkpoints/
+│   ├── latest_checkpoint.json
+│   ├── final_adapter/
+│   ├── logs/
+│   ├── metadata/
+│   ├── evaluation/
+│   └── _RUN_STATUS.json
+└── cross_validation_seed42/
 ~~~
 
-Drive 中已建立 data/experiments/qwen35_baseline 文件夹。每个同步完成的 Checkpoint 都有 _SYNC_COMPLETE.json；恢复程序会检查标记和文件大小清单，不会将未完整复制的目录用于断点续训。
+测试结果包括：
 
-## Colab 初始化
+- classification_predictions.csv
+- classification_metrics.json
+- classification_report.csv
+- confusion_matrix.csv
+- joint_predictions.csv
+- report_metrics.json
+- evidence_metrics.json
+- evaluation_summary.json
 
-在 Colab 选择 A100 Runtime 后执行：
+## 9. 评估指标
 
-~~~python
-from google.colab import drive
-drive.mount("/content/drive")
-~~~
+分类：
+- Accuracy
+- Macro-F1
+- Weighted-F1
+- Balanced Accuracy
+- Per-class Precision / Recall / F1
+- Confusion Matrix
 
-克隆仓库并安装依赖：
+报告生成：
+- 字符级 ROUGE-L
+- JSON 解析成功率
+
+证据摘要：
+- 字段级 exact accuracy
+- 整体 exact match rate
+
+报告指标只在 needs_manual_check=False 的测试样本上计算。证据摘要指标只反映模型对现有 slots 弱监督目标的复现能力，不等同于临床解释正确性。
+
+## 10. 独立运行命令
+
+如果不使用一键脚本，可按顺序执行：
 
 ~~~bash
-git clone https://github.com/shangguanhaoxi/mciai.git
-cd mciai
-pip install -r experiments/qwen35_baseline/requirements-colab.txt
+python experiments/qwen35_baseline/build_manifest.py
+python experiments/qwen35_baseline/train.py --fold 0
+python experiments/qwen35_baseline/evaluate.py --fold 0
 ~~~
 
-将模型从 Drive 复制到 Colab 本地磁盘，提高加载速度：
+evaluate.py 默认在评估结束后刷新并卸载 Drive。不要在训练/测试或文件同步尚未完成时断开 Colab Runtime。
 
-~~~bash
-mkdir -p /content/models
-rsync -ah --info=progress2 \
-  "/content/drive/MyDrive/data/Qwen3.5-9B/" \
-  "/content/models/Qwen3.5-9B/"
-~~~
+## 11. 当前明确未实现的内容
 
-推荐模型加载路径为 /content/models/Qwen3.5-9B；Drive 中的基座模型副本保持不变。
+1. Mask 到视觉 token 的空间映射和辅助损失。
+2. 医生标注的病理判断依据/因果解释监督。
+3. 医学知识 RAG。
+4. ROSE、OT 和图模块。
+5. 多图像、多帧或多 ROI 的病例级聚合。
 
-## 预检
-
-选择一张真实 CDFI 图像执行冒烟测试。预检报告直接写入 Drive：
-
-~~~bash
-python experiments/qwen35_baseline/preflight.py \
-  --model-dir "/content/models/Qwen3.5-9B" \
-  --sample-image "/content/drive/MyDrive/data/重新标注_按编号整理/实际病例目录/CDFI_224.png" \
-  --report "/content/drive/MyDrive/data/experiments/qwen35_baseline/preflight_report.json"
-~~~
-
-请将图像路径替换为真实存在的病例图像路径。
-
-## 训练时接入自动 Checkpoint 同步
-
-训练输出写到 Colab 本地磁盘，Drive 只保存持久化副本。以下是 Hugging Face Trainer 的接入方式，需在正式训练脚本中使用：
-
-~~~python
-from pathlib import Path
-from transformers import TrainingArguments, Trainer
-from experiments.qwen35_baseline.drive_sync import (
-    DriveSyncCallback,
-    restore_latest_checkpoint,
-    save_final_artifacts,
-    sync_evaluation_results,
-    finalize_run,
-    require_drive_mount,
-    flush_and_unmount_drive,
-)
-
-run_id = "qwen35_lora_seed42_fold0"  # 每次实验使用唯一名称
-local_run = Path("/content/mciai_runs/qwen35_baseline") / run_id
-drive_run = Path("/content/drive/MyDrive/data/experiments/qwen35_baseline") / run_id
-
-local_run.mkdir(parents=True, exist_ok=True)
-require_drive_mount(drive_run)
-
-# 若存在上次中断的完整 Checkpoint，先复制回本地磁盘。
-resume_checkpoint = restore_latest_checkpoint(drive_run, local_run)
-
-training_args = TrainingArguments(
-    output_dir=str(local_run),
-    bf16=True,
-    gradient_checkpointing=True,
-    save_strategy="steps",
-    save_steps=50,              # 应根据每折总 step 数调整
-    save_total_limit=2,          # 仅限制 Colab 本地临时 Checkpoint 数量
-    save_only_model=False,       # 保留 Optimizer / Scheduler / RNG，支持断点续训
-    logging_strategy="steps",
-    logging_steps=10,
-    report_to="none",
-    # 其余 batch、epoch、学习率和评估参数在正式训练脚本中配置
-)
-
-trainer = Trainer(
-    model=model,
-    args=training_args,
-    train_dataset=train_dataset,
-    eval_dataset=eval_dataset,
-    data_collator=data_collator,
-    callbacks=[
-        DriveSyncCallback(
-            drive_run_dir=drive_run,
-            local_run_dir=local_run,
-            keep_last_n=None,  # 默认保留全部远端 Checkpoint，优先保证可恢复性
-            strict=True,        # 同步失败则报错停止，不静默丢失最新进度
-        )
-    ],
-)
-
-train_result = trainer.train(resume_from_checkpoint=resume_checkpoint)
-
-# 保存最终 LoRA Adapter、Processor、Trainer 状态和训练指标。
-save_final_artifacts(
-    trainer=trainer,
-    processor=processor,
-    local_run_dir=local_run,
-    drive_run_dir=drive_run,
-    train_metrics=train_result.metrics,
-)
-
-# 测试脚本把预测、指标和分类报告写入 local_run/evaluation 后执行：
-sync_evaluation_results(local_run / "evaluation", drive_run)
-
-# 全部训练和测试结束后同步剩余产物、写入完成标记并刷新 Drive：
-finalize_run(local_run, drive_run, status="completed")
-flush_and_unmount_drive()
-~~~
-
-注意：以上是持久化模块的接入示例，不是已经完成的数据训练脚本。正式训练脚本必须实现正确的多模态数据集、仅对 Assistant 目标计算 Loss、病例级划分和任务输出解析后，才能运行完整实验。
-
-## 中断恢复
-
-重新连接 Colab、重新挂载 Drive、克隆仓库后：
-
-~~~python
-from pathlib import Path
-from experiments.qwen35_baseline.drive_sync import (
-    require_drive_mount,
-    restore_latest_checkpoint,
-)
-
-drive_run = Path("/content/drive/MyDrive/data/experiments/qwen35_baseline/qwen35_lora_seed42_fold0")
-local_run = Path("/content/mciai_runs/qwen35_baseline/qwen35_lora_seed42_fold0")
-
-require_drive_mount(drive_run)
-resume_checkpoint = restore_latest_checkpoint(drive_run, local_run)
-print("恢复点：", resume_checkpoint)
-~~~
-
-将返回值传给 trainer.train(resume_from_checkpoint=resume_checkpoint)。如果 Drive 中没有完整 Checkpoint，则返回 None。
-
-## 训练/测试结束后的安全退出
-
-不要在同步尚未完成时断开 Runtime。所有最终 Adapter、测试输出和状态文件写入 Drive 后，执行：
-
-~~~python
-from google.colab import drive
-drive.flush_and_unmount()
-~~~
-
-等待该单元格成功结束，再通过 Colab 菜单断开 Runtime。Colab 不提供稳定的 Python API 来替用户点击断开按钮；flush_and_unmount() 可在退出前刷新并卸载 Drive。
-
-## 重要限制和待完成事项
-
-1. preflight.py 只用于模型环境检查，不是正式训练。
-2. drive_sync.py 已实现通用持久化机制，但还需要由正式 train.py 和 evaluate.py 调用。
-3. 训练中每次保存 Checkpoint 后立即同步；同步失败时 strict=True 会让训练报错停止，避免继续训练却误以为 Drive 已经保存。
-4. 断点恢复只使用带 _SYNC_COMPLETE.json 且文件清单、大小核验通过的 Checkpoint。
-5. 最终测试结果应包含真实标签、预测标签、概率（如可用）、去标识化病例键、分类指标、混淆矩阵和错误案例索引。患者身份信息不应写入日志或 GitHub。
-6. save_steps 必须根据每折训练步数和可接受的最大进度损失设置；50 步只是示例。
-7. Colab Drive 挂载是文件同步路径，不等同于本地磁盘。训练和测试结束后必须等待同步成功，并执行 drive.flush_and_unmount()。
-8. GitHub 只保存代码和配置；模型权重、患者数据、Adapter、Checkpoint 和预测结果全部保存在 Google Drive。
+本工程是第一阶段可运行的 Qwen3.5 多模态 SFT baseline，不应将其描述为已经实现完整 MCIAI 方法。
