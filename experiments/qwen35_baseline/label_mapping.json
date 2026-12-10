@@ -1,0 +1,27 @@
+{
+  "source_file": "病理资料.xlsx",
+  "source_sheet": "匹配结果（392条）",
+  "source_label_column": "病理亚型",
+  "source_case_id_column": "编号",
+  "patient_group_column": "匿名患者编号",
+  "case_count": 392,
+  "unique_patient_count": 383,
+  "repeated_patient_groups": 9,
+  "mapping_order": ["ACC", "BCA", "MEC", "PA", "Warthin"],
+  "num_classes": 5,
+  "label_to_id": {
+    "ACC": 0,
+    "BCA": 1,
+    "MEC": 2,
+    "PA": 3,
+    "Warthin": 4
+  },
+  "classes": [
+    {"id": 0, "code": "ACC", "name_zh": "腺样囊性癌", "case_count": 17, "patient_count": 17, "malignancy": 1},
+    {"id": 1, "code": "BCA", "name_zh": "基底细胞腺瘤", "case_count": 34, "patient_count": 33, "malignancy": 0},
+    {"id": 2, "code": "MEC", "name_zh": "黏液表皮样癌", "case_count": 18, "patient_count": 16, "malignancy": 1},
+    {"id": 3, "code": "PA", "name_zh": "多形性腺瘤", "case_count": 259, "patient_count": 254, "malignancy": 0},
+    {"id": 4, "code": "Warthin", "name_zh": "Warthin瘤（沃辛瘤）", "case_count": 64, "patient_count": 63, "malignancy": 0}
+  ],
+  "important_note": "该表实际只出现五种病理亚型；不包含 Other malignant 或 Other benign。任何新出现的亚型都必须先人工定义映射，不能自动归入其他类。"
+}
