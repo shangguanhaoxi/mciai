@@ -80,10 +80,10 @@ def parse_args() -> argparse.Namespace:
 
 def check_environment() -> dict[str, Any]:
     if not torch.cuda.is_available():
-        raise RuntimeError("没有检测到 CUDA GPU。请在 Colab 中选择 A100 GPU Runtime。")
+        raise RuntimeError("没有检测到 CUDA GPU。请在 Colab 中选择支持的 GPU Runtime。")
 
     if not torch.cuda.is_bf16_supported():
-        raise RuntimeError("当前 GPU/PyTorch 环境不支持 BF16；本实验预期使用 Colab A100。")
+        raise RuntimeError("当前 GPU/PyTorch 环境不支持 BF16；bf16_lora 和 4bit_qlora 两种模式均要求 BF16 计算。")
 
     gpu_name = torch.cuda.get_device_name(0)
     capability = torch.cuda.get_device_capability(0)
