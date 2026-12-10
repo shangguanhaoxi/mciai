@@ -67,7 +67,7 @@ Run a small Mask smoke test on L4:
   --fold 0 \
   --max-train-examples 16 \
   --eval-limit 4 \
-  --run-tag smoke \
+  --run-tag mask_smoke \
   --finetune-mode 4bit_qlora
 ~~~
 
