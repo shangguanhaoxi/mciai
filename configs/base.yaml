@@ -1,24 +1,21 @@
-# Paths are local runtime paths. Keep patient-level data outside this repository.
+# 路径使用 Colab Runtime 中的实际挂载路径；患者级原始数据不进入 GitHub。
 data:
-  drive_root: null
-  manifest_path: null
-  image_root: null
-  mask_root: null
-  outpatient_table: null
-  ultrasound_report_table: null
-  pathology_table: null
+  drive_root: /content/drive/MyDrive/data
+  model_path: /content/models/Qwen3.5-9B
+  image_root: /content/drive/MyDrive/data/重新标注_按编号整理
+  mask_root: null  # Mask 只在训练阶段作为辅助监督，不作为推理输入
+  outpatient_table: /content/drive/MyDrive/data/门诊信息-gemini
+  ultrasound_report_table: /content/drive/MyDrive/data/超声报告文字版本-Gemini
+  pathology_table: /content/drive/MyDrive/data/病理资料.xlsx
+  experiment_root: /content/drive/MyDrive/data/experiments/qwen35_baseline
 
 task:
-  subtype_labels:
-    - ACC
-    - BCA
-    - MEC
-    - pleomorphic_adenoma
-    - other_malignant
-    - other_benign
+  num_classes: 5
+  label_names: null  # 必须根据最终五分类病例清单填写，禁止沿用旧的六分类映射
   inputs:
     - outpatient_first_visit_text
     - ultrasound_image
+  training_only_inputs:
     - tumor_segmentation_mask
   outputs:
     - ultrasound_report
@@ -26,9 +23,25 @@ task:
     - evidence_rationale
 
 model:
-  family: Qwen3-VL
-  checkpoint: null # Set after confirming the checkpoint and GPU environment.
+  family: Qwen3.5
+  checkpoint: Qwen/Qwen3.5-9B
+  precision: bfloat16
+  quantization: null
+  vision_encoder_trainable: false
+  fine_tuning: LoRA
+  lora:
+    r: 16
+    alpha: 32
+    dropout: 0.1
 
 reproducibility:
   seed: 42
   split_unit: patient
+
+persistence:
+  local_output_root: /content/mciai_runs/qwen35_baseline
+  sync_checkpoints_to_drive: true
+  keep_last_n_checkpoints: 2
+  save_final_adapter_and_processor: true
+  sync_training_logs_and_evaluation: true
+  flush_drive_before_runtime_disconnect: true
