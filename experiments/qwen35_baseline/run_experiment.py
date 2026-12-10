@@ -139,7 +139,11 @@ def aggregate_cv(seed: int) -> Path:
         joint_summary = {
             "eligible_case_count": len(joint),
             "char_rouge_l_mean": float(rouge.mean()) if len(rouge) else None,
-            "joint_json_parse_rate": float(joint["json_parse_success"].astype(bool).mean()),
+            "joint_json_parse_rate": float(
+                joint["json_parse_success"].map(
+                    lambda value: str(value).strip().lower() in {"true", "1", "yes"}
+                ).mean()
+            ),
             "note": "仅包含 Manifest 中 needs_manual_check=False 的病例。",
         }
         write_json(output / "report_metrics.json", joint_summary)
