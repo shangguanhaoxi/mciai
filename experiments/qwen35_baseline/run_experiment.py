@@ -40,7 +40,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--run-tag", type=str, default="v2", help="运行标识；冒烟测试请使用 smoke，避免与正式实验 Checkpoint 混用。")
     parser.add_argument("--fold", type=int, default=0, help="运行单个 fold，范围 0-4。")
     parser.add_argument("--all-folds", action="store_true", help="依次运行五折交叉验证。")
-    parser.add_argument("--epochs", type=float, default=3.0)
+    parser.add_argument("--epochs", type=float, default=10.0)
     parser.add_argument("--learning-rate", type=float, default=1e-4)
     parser.add_argument("--save-steps", type=int, default=25)
     parser.add_argument("--max-train-examples", type=int, default=0, help="仅用于冒烟测试。")
