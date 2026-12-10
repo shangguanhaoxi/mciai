@@ -206,16 +206,16 @@ L4 命令：
 - LoRA target：language_model 下的 Linear（QLoRA 同时识别 bitsandbytes Linear4bit），排除视觉模块和 lm_head。
 - Per-device batch size：1。
 - Gradient accumulation：8。
-- Epoch：3。
+- 最大 Epoch：10；每个 Epoch 结束进行验证，连续 3 次验证无改善则 Early Stopping。
 - Learning rate：1e-4。
 - Optimizer：AdamW。
-- Scheduler：Cosine，warmup ratio=0.05。
+- Scheduler：Cosine，warmup ratio=0.05（使用 warmup_ratio 参数）。
 - Gradient checkpointing：开启。
-- Checkpoint：每 25 个 optimizer steps 保存并同步。
+- Checkpoint：每个 Epoch 保存并同步；本地/Drive 保留最近 2 个及 best checkpoint。
 - 本地保留最近 2 个 Checkpoint；Drive 保留最近 2 个及 best checkpoint。
 - 保存 Optimizer、Scheduler 和 RNG 状态，支持断点续训。
 
-以上是首轮可运行配置，不代表已经在 Colab A100 上完成实测。显存、吞吐和训练 loss 需要首轮 Runtime 运行后确认。
+以上是首轮可运行配置，不代表已经在 Colab A100 上完成实测。显存、吞吐和训练 loss 需要首轮 Runtime 运行后确认。10 Epoch 是上限，实际训练由验证集 SFT loss 的 Early Stopping 决定。
 
 ## 8. 断点恢复与结果保存
 
