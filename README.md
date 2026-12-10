@@ -1,77 +1,85 @@
 # MCIAI
 
-Research codebase for multimodal salivary-gland lesion analysis using outpatient first-visit information and ultrasound data.
+面向唾液腺肿瘤超声分析的多模态 AI 研究代码库。项目融合门诊初诊信息与超声图像，目标是生成标准化超声报告、预测肿瘤亚型，并提供基于临床与影像证据的判断依据。
 
-## Research task
+## 当前任务定义
 
-The intended system has three outputs:
+### 输入
 
-1. A structured, standardized ultrasound report.
-2. A six-class tumor-subtype prediction.
-3. An evidence-based explanation that links the prediction to the available clinical and imaging evidence.
+1. 门诊初诊信息：以自然语言文本形式输入，保留查体描述和临床语义。
+2. 超声图像：使用病例目录中的 CDFI_*.png，作为模型实际使用的超声图像输入。
+3. 肿瘤分割 Mask：仅在训练阶段使用，不作为推理阶段的模型输入。
 
-The current working input specification is:
-- Outpatient first-visit information, represented as natural-language text.
-- Ultrasound image data (the exact source image/ROI selection rule will be fixed during the data audit).
-- The corresponding tumor segmentation mask.
+### 输出
 
-The six working subtype labels are:
-- ACC — adenoid cystic carcinoma
-- BCA — basal cell adenoma
-- MEC — mucoepidermoid carcinoma
-- PA — pleomorphic adenoma
-- Other malignant
-- Other benign
+1. 结构化、标准化的超声报告。
+2. 五分类肿瘤亚型预测。
+3. 与临床信息和超声影像证据相对应的判断依据。
 
-These labels and the report schema must be checked against the authoritative pathology and report tables before training.
+当前五个类别的名称和编码应以最新病理标签清单为准。旧版配置中的六分类映射已经废弃，不应直接用于训练。
 
-## Data source
+## 数据与模型存储
 
-The dataset is stored separately in Google Drive. The repository must contain code and documentation only; do not commit patient-level images, masks, clinical records, pathology tables, exported datasets, checkpoints, or other sensitive data.
+患者级原始数据和模型权重存储在受控 Google Drive 中，不提交到 GitHub。
 
-The current Drive folder contains separate areas for:
-- Re-annotated image/mask data organized by case.
-- Outpatient first-visit information.
-- Ultrasound report text and structured report annotations.
-- Pathology reference data.
+当前 Drive 的 data 目录包含：
 
-See [docs/data_audit.md](docs/data_audit.md) for the initial audit checklist and [configs/base.yaml](configs/base.yaml) for the intended local data-path configuration.
+- Qwen3.5-9B：Post-trained / Instruct 基座模型。
+- 重新标注_按编号整理：按病例编号整理的图像及分割标注。
+- 门诊信息-gemini：门诊初诊文本的 Excel 和 JSON 导出。
+- 超声报告文字版本-Gemini：超声报告文本的 Excel 和 JSON 导出。
+- 病理资料.xlsx：病理资料工作簿。
+- experiments：训练、验证、测试的持久化结果。
 
-## Repository layout
+根据 2026 年 12 月 10 日的项目交接说明，当前共有 392 例病例，392 例均有 CDFI_*.png。病例数不等于独立患者数；所有数据划分必须遵循患者级分组，避免同一患者的数据跨训练集和测试集。
 
-```text
+## 当前 Baseline
+
+第一阶段基线设定：
+
+- 模型：Qwen/Qwen3.5-9B（Post-trained / Instruct）
+- 硬件：Google Colab A100 40GB
+- 精度：BF16，非量化
+- 微调：LoRA，r=16、alpha=32、dropout=0.1
+- 视觉编码器：冻结
+- Mask：训练阶段辅助监督，推理阶段不输入
+
+工程目录：[experiments/qwen35_baseline](experiments/qwen35_baseline/README.md)
+
+当前已经实现：
+- 模型权重和 GPU 环境预检。
+- LoRA 注入及单图前向/反向传播冒烟测试。
+- Checkpoint、最终 Adapter、Processor、训练日志和评估产物的 Google Drive 同步工具。
+- 最近完整 Checkpoint 的恢复功能。
+- Drive 同步模块的自动化单元测试。
+
+正式多模态训练脚本、数据集构建和评估脚本仍待完成；不能将当前预检脚本视为正式训练入口。
+
+## 仓库结构
+
+~~~text
 .
-├── configs/             # Experiment configuration
-├── docs/                # Data contracts, audit notes, and methodology
-├── scripts/             # Reproducible command-line entry points
-├── src/mciai/           # Python package
-└── tests/               # Unit and data-integrity tests
-```
+├── configs/                         # 实验配置
+├── docs/                            # 数据审计与方法文档
+├── experiments/
+│   └── qwen35_baseline/              # Qwen3.5-9B 基线工程
+├── scripts/                         # 命令行脚本
+├── src/mciai/                       # Python 项目代码
+└── tests/                            # 测试
+~~~
 
-## Getting started
+## 数据安全与可复现性
 
-Use Python 3.10 or later.
+- 不要将患者图像、Mask、门诊记录、病理资料、患者级清单、模型权重、Adapter、Checkpoint 或预测结果提交到 GitHub。
+- GitHub 仅保存代码、配置和去标识化文档。
+- 实验输出写入 Google Drive 的 data/experiments/qwen35_baseline。
+- 数据划分必须按患者分组。
+- 缺失/未记录与明确阴性必须区分。
+- 每次实验使用独立 run_id，保存配置、随机种子、环境信息、训练日志和评估结果。
 
-```bash
-python -m venv .venv
-source .venv/bin/activate        # Windows: .venv\\Scripts\\activate
-pip install -e ".[dev]"
-```
+## 环境与使用
 
-The model-specific dependencies and training commands will be added after confirming the target Qwen3-VL checkpoint, GPU environment, and image preprocessing contract.
+Qwen3.5 基线的 Colab 环境、预检、Drive 同步和恢复步骤，请参阅：
 
-## Initial development sequence
+[Qwen3.5-9B Baseline 使用说明](experiments/qwen35_baseline/README.md)
 
-1. Audit the Drive data: file inventory, case-level joins, image/mask correspondence, label availability, missingness, and duplicate/patient grouping.
-2. Freeze a versioned data manifest and patient-level train/validation/test split.
-3. Implement and test preprocessing and the Qwen3-VL baseline.
-4. Evaluate report generation, subtype classification, and evidence quality separately.
-5. Add multimodal interaction and lesion-centric modules only after establishing a reproducible baseline.
-
-## Data governance
-
-- Keep the Drive dataset private and access-controlled.
-- Use de-identified research identifiers in manifests and logs.
-- Never commit raw or derived patient-level data to this repository.
-- Do not place credentials, access tokens, or private Drive links in source files.
-- Confirm institutional ethics and data-governance requirements before cloud-based model training or external processing.
