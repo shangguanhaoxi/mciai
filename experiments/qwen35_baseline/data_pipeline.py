@@ -209,6 +209,11 @@ class MultimodalSFTDataset(Dataset):
             else:
                 item[key] = value
 
+        # 所有与序列长度对齐的字段必须同步截断，避免多模态 token 辅助字段与 input_ids 错位。
+        for key, value in list(item.items()):
+            if key not in {"pixel_values"} and torch.is_tensor(value) and value.ndim >= 1:
+                if value.shape[-1] == full_ids.shape[-1]:
+                    item[key] = value[..., : self.max_length]
         input_ids = item["input_ids"][: self.max_length]
         attention_mask = item.get("attention_mask", torch.ones_like(input_ids))[: self.max_length]
         labels = input_ids.clone()
