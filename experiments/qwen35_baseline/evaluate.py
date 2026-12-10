@@ -185,7 +185,7 @@ def main() -> None:
         raise RuntimeError("评估需要支持 BF16 的 CUDA GPU。")
 
     require_drive_mount(args.drive_experiment_root)
-    run_id = args.run_id or f"qwen35_lora_seed{args.seed}_fold{args.fold}"
+    run_id = args.run_id or f"qwen35_lora_v2_seed{args.seed}_fold{args.fold}"
     local_run = args.local_run_root / run_id
     drive_run = args.drive_experiment_root / run_id
     require_drive_mount(drive_run)
@@ -236,8 +236,8 @@ def main() -> None:
 
     class_metrics = classification_metrics(test_records, classification_predictions)
 
-    # 任务二：仅在人工复核标记为 False 的病例上评估联合报告和影像证据摘要。
-    report_records = [r for r in test_records if bool(r["report_eligible"])]
+    # 任务二：在全部测试病例上评估联合报告和影像证据摘要，不使用历史质检标记筛选。
+    report_records = list(test_records)
     if args.limit > 0:
         report_records = report_records[: args.limit]
     joint_predictions: list[dict[str, Any]] = []
@@ -311,13 +311,13 @@ def main() -> None:
             local_eval / "joint_predictions.csv", index=False, encoding="utf-8-sig"
         )
     report_metrics = {
-        "eligible_test_case_count": len(report_records),
+        "test_case_count": len(report_records),
         "char_rouge_l_mean": float(np.mean(report_scores)) if report_scores else None,
         "joint_json_parse_count": int(sum(x["json_parse_success"] for x in joint_predictions)),
         "joint_label_accuracy": float(np.mean([
             x["true_label"] == x["joint_predicted_label"] for x in joint_predictions
         ])) if joint_predictions else None,
-        "note": "仅在 needs_manual_check=False 的测试病例上评估报告和证据摘要。",
+        "note": "全部测试病例均参与报告和证据摘要评估。",
     }
     evidence_metrics = {
         "parsed_count": evidence_parsed,
