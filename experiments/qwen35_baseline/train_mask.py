@@ -277,7 +277,7 @@ def main() -> None:
     if not args.manifest.is_file() or not args.splits.is_file():
         raise FileNotFoundError("Manifest 或 splits.json 不存在，请先运行 build_manifest.py。")
 
-    run_id = args.run_id or build_run_id(args.finetune_mode, "v2", args.seed, args.fold)
+    run_id = args.run_id or build_run_id(args.finetune_mode, "mask_aux_v1", args.seed, args.fold)
     local_run = args.local_run_root / run_id
     drive_run = args.drive_experiment_root / run_id
     local_run.mkdir(parents=True, exist_ok=True)
