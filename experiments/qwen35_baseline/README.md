@@ -139,10 +139,12 @@ run_experiment.py 会自动挂载 Google Drive。首次运行会将 Drive 中约
 !python experiments/qwen35_baseline/run_experiment.py \
   --fold 0 \
   --max-train-examples 16 \
-  --eval-limit 4
+  --eval-limit 4 \
+  --rebuild-manifest \
+  --run-tag smoke
 ~~~
 
-这只用于检查程序能否运行，不能作为正式实验结果，也不会生成完整五折汇总。
+这只用于检查程序能否运行，不能作为正式实验结果，也不会生成完整五折汇总。冒烟测试使用独立的 smoke Run ID，不会与正式 v2 Checkpoint 混用。
 
 ## 7. 默认训练配置
 
