@@ -150,8 +150,8 @@ trainer = Trainer(
         DriveSyncCallback(
             drive_run_dir=drive_run,
             local_run_dir=local_run,
-            keep_last_n=2,
-            strict=True,  # 同步失败则报错停止，不静默丢失最新进度
+            keep_last_n=None,  # 默认保留全部远端 Checkpoint，优先保证可恢复性
+            strict=True,        # 同步失败则报错停止，不静默丢失最新进度
         )
     ],
 )
