@@ -299,7 +299,7 @@ def main() -> None:
         gradient_accumulation_steps=args.gradient_accumulation_steps,
         learning_rate=args.learning_rate,
         weight_decay=0.01,
-        warmup_ratio=0.05,
+        warmup_steps=0.05,
         lr_scheduler_type="cosine",
         optim="adamw_torch",
         bf16=True,
