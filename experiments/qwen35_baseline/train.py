@@ -20,7 +20,7 @@ import transformers
 import peft
 from torch.utils.data import DataLoader, WeightedRandomSampler
 from peft import LoraConfig, get_peft_model
-from transformers import AutoProcessor, Trainer, TrainingArguments
+from transformers import AutoProcessor, EarlyStoppingCallback, Trainer, TrainingArguments
 
 from finetune_config import build_run_id, mode_metadata, validate_finetune_mode
 from model_utils import find_language_linear_targets, load_qwen_model, prepare_model_for_finetuning
@@ -62,7 +62,7 @@ def parse_args() -> argparse.Namespace:
     )
     parser.add_argument("--fold", type=int, default=0)
     parser.add_argument("--seed", type=int, default=42)
-    parser.add_argument("--epochs", type=float, default=3.0)
+    parser.add_argument("--epochs", type=float, default=10.0)
     parser.add_argument("--learning-rate", type=float, default=1e-4)
     parser.add_argument("--batch-size", type=int, default=1)
     parser.add_argument("--gradient-accumulation-steps", type=int, default=8)
@@ -267,7 +267,7 @@ def main() -> None:
             "learning_rate": args.learning_rate,
             "batch_size": args.batch_size,
             "gradient_accumulation_steps": args.gradient_accumulation_steps,
-            "save_steps": args.save_steps,
+            "save_strategy": "epoch",
             "max_length": args.max_length,
             "class_balanced_sampling": not args.no_class_balanced_sampling,
         },
@@ -299,7 +299,7 @@ def main() -> None:
         gradient_accumulation_steps=args.gradient_accumulation_steps,
         learning_rate=args.learning_rate,
         weight_decay=0.01,
-        warmup_steps=0.05,
+        warmup_ratio=0.05,
         lr_scheduler_type="cosine",
         optim="adamw_torch",
         bf16=True,
@@ -310,10 +310,8 @@ def main() -> None:
         logging_strategy="steps",
         logging_steps=10,
         logging_first_step=True,
-        eval_strategy="steps",
-        eval_steps=args.save_steps,
-        save_strategy="steps",
-        save_steps=args.save_steps,
+        eval_strategy="epoch",
+        save_strategy="epoch",
         save_total_limit=2,
         save_only_model=False,
         load_best_model_at_end=True,
@@ -342,7 +340,8 @@ def main() -> None:
                 local_run_dir=local_run,
                 keep_last_n=2,
                 strict=True,
-            )
+            ),
+            EarlyStoppingCallback(early_stopping_patience=3, early_stopping_threshold=0.0),
         ],
         balanced_sampling=not args.no_class_balanced_sampling,
     )
