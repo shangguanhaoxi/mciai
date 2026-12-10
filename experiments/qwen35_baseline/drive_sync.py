@@ -254,12 +254,13 @@ class DriveSyncCallback(TrainerCallback):
         self,
         drive_run_dir: Path,
         local_run_dir: Path,
-        keep_last_n: int = 2,
+        keep_last_n: int | None = None,
         strict: bool = True,
     ) -> None:
         self.drive_run_dir = require_drive_mount(Path(drive_run_dir))
         self.local_run_dir = Path(local_run_dir)
-        self.keep_last_n = max(1, int(keep_last_n))
+        # 默认保留所有已同步 Checkpoint，避免新上传尚未完成云端刷新时删除旧恢复点。
+        self.keep_last_n = None if keep_last_n is None else max(1, int(keep_last_n))
         self.strict = strict
         self.metrics_file = self.local_run_dir / "logs" / "trainer_metrics.jsonl"
 
@@ -318,11 +319,12 @@ class DriveSyncCallback(TrainerCallback):
                 Path(state.best_model_checkpoint).name
                 if state.best_model_checkpoint else None
             )
-            _prune_remote_checkpoints(
-                self.drive_run_dir / "checkpoints",
-                self.keep_last_n,
-                best_name,
-            )
+            if self.keep_last_n is not None:
+                _prune_remote_checkpoints(
+                    self.drive_run_dir / "checkpoints",
+                    self.keep_last_n,
+                    best_name,
+                )
             print(f"[Drive] 已同步并校验 {checkpoint_name}")
 
         self._run_sync(_sync_checkpoint)
