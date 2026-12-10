@@ -273,6 +273,17 @@ def main() -> None:
 
     records = load_manifest_records(args.manifest)
     train_records, val_records, test_records = load_fold_records(records, args.splits, args.fold)
+    missing_masks = [
+        str(record.get("case_id", ""))
+        for record in train_records
+        if str(record.get("mask_exists", "")).strip().lower() not in {"true", "1", "yes"}
+        or not Path(str(record.get("mask_path", ""))).is_file()
+    ]
+    if missing_masks:
+        raise RuntimeError(
+            f"Mask 训练要求所有训练病例均有可读取的 .seg.nrrd；缺失 {len(missing_masks)} 例："
+            f"{missing_masks[:20]}"
+        )
     if args.max_train_examples > 0:
         train_records = train_records[: args.max_train_examples]
         val_records = val_records[: max(1, min(len(val_records), args.max_train_examples // 4 or 1))]
