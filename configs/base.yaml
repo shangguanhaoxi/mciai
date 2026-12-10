@@ -1,26 +1,49 @@
-# 路径使用 Colab Runtime 中的实际挂载路径；患者级原始数据不进入 GitHub。
+# Qwen3.5-9B multimodal LoRA baseline; paths refer to Colab runtime.
 data:
   drive_root: /content/drive/MyDrive/data
-  model_path: /content/models/Qwen3.5-9B
+  model_drive_path: /content/drive/MyDrive/data/Qwen3.5-9B
+  model_local_path: /content/models/Qwen3.5-9B
   image_root: /content/drive/MyDrive/data/重新标注_按编号整理
-  mask_root: null  # Mask 只在训练阶段作为辅助监督，不作为推理输入
-  outpatient_table: /content/drive/MyDrive/data/门诊信息-gemini
-  ultrasound_report_table: /content/drive/MyDrive/data/超声报告文字版本-Gemini
   pathology_table: /content/drive/MyDrive/data/病理资料.xlsx
+  outpatient_json: /content/drive/MyDrive/data/门诊信息-gemini/outpatient_gemini_392.json
+  ultrasound_json: /content/drive/MyDrive/data/超声报告文字版本-Gemini/ultrasound_cot_clean_392_v3.json
+  manifest_dir: /content/drive/MyDrive/data/experiments/qwen35_baseline/data_manifest
   experiment_root: /content/drive/MyDrive/data/experiments/qwen35_baseline
 
 task:
   num_classes: 5
-  label_names: null  # 必须根据最终五分类病例清单填写，禁止沿用旧的六分类映射
+  label_names:
+    - ACC
+    - BCA
+    - MEC
+    - PA
+    - Warthin
+  label_to_id:
+    ACC: 0
+    BCA: 1
+    MEC: 2
+    PA: 3
+    Warthin: 4
+  classification_cases: all 392 labeled cases
+  joint_report_cases: report_eligible only; source currently has 320 cases
+  evidence_target: structured slots summary; weak supervision, not expert causal rationale
   inputs:
     - outpatient_first_visit_text
-    - ultrasound_image
-  training_only_inputs:
-    - tumor_segmentation_mask
+    - gland_site
+    - CDFI_*.png
   outputs:
     - ultrasound_report
     - tumor_subtype
-    - evidence_rationale
+    - evidence_summary
+
+data_quality:
+  case_count: 392
+  unique_patient_count: 383
+  repeated_patient_groups: 9
+  report_manual_check_count: 72
+  patient_group_key: 匿名患者编号
+  report_target_field: cot_ultrasound_text
+  report_target_source: ultrasound_cot_clean_392_v3.json
 
 model:
   family: Qwen3.5
@@ -33,15 +56,29 @@ model:
     r: 16
     alpha: 32
     dropout: 0.1
+    target_scope: all nn.Linear modules under language_model only
 
-reproducibility:
-  seed: 42
-  split_unit: patient
+mask:
+  manifest_records_mask_and_volume_paths: true
+  consumed_by_this_baseline: false
+  note: Mask is retained for subsequent auxiliary-supervision experiments; no spatially aligned mask loss is implemented in this first SFT baseline.
+
+training:
+  split_method: StratifiedGroupKFold
+  n_splits: 5
+  validation_split: patient_grouped_inner_4_fold
+  epochs: 3
+  per_device_batch_size: 1
+  gradient_accumulation_steps: 8
+  learning_rate: 0.0001
+  save_steps: 25
+  class_balanced_sampling: inverse_sqrt_frequency
 
 persistence:
   local_output_root: /content/mciai_runs/qwen35_baseline
   sync_checkpoints_to_drive: true
-  keep_last_n_checkpoints: 2
+  remote_checkpoints_kept: 2_plus_best
+  save_optimizer_scheduler_rng: true
   save_final_adapter_and_processor: true
   sync_training_logs_and_evaluation: true
-  flush_drive_before_runtime_disconnect: true
+  flush_drive_after_train_and_test: true
