@@ -1,0 +1,42 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+
+# Secrets and local environment
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+
+# Research data and derived artifacts
+data/
+raw_data/
+processed_data/
+outputs/
+runs/
+checkpoints/
+artifacts/
+logs/
+wandb/
+mlruns/
+
+# Patient-level / imaging files (defense in depth)
+*.nrrd
+*.nii
+*.nii.gz
+*.dcm
+*.dicom
+*.seg.nrrd
+
+# Local notebooks and editor state
+.ipynb_checkpoints/
+.DS_Store
+.vscode/
+.idea/
