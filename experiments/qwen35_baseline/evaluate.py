@@ -23,7 +23,10 @@ from sklearn.metrics import (
     f1_score,
 )
 from PIL import Image
-from transformers import AutoProcessor, Qwen3_5ForConditionalGeneration
+from transformers import AutoProcessor
+
+from finetune_config import build_run_id, mode_metadata, validate_finetune_mode
+from model_utils import load_qwen_model
 
 from data_pipeline import (
     LABELS,
@@ -62,6 +65,10 @@ def parse_args() -> argparse.Namespace:
     )
     parser.add_argument("--local-run-root", type=Path, default=Path("/content/mciai_runs/qwen35_baseline"))
     parser.add_argument("--run-id", type=str, default=None)
+    parser.add_argument(
+        "--finetune-mode", choices=("bf16_lora", "4bit_qlora"), default="bf16_lora",
+        help="必须与训练该 Adapter 时使用的微调模式一致。",
+    )
     parser.add_argument("--adapter-path", type=Path, default=None)
     parser.add_argument("--fold", type=int, default=0)
     parser.add_argument("--seed", type=int, default=42)
@@ -185,7 +192,8 @@ def main() -> None:
         raise RuntimeError("评估需要支持 BF16 的 CUDA GPU。")
 
     require_drive_mount(args.drive_experiment_root)
-    run_id = args.run_id or f"qwen35_lora_v2_seed{args.seed}_fold{args.fold}"
+    args.finetune_mode = validate_finetune_mode(args.finetune_mode)
+    run_id = args.run_id or build_run_id(args.finetune_mode, "v2", args.seed, args.fold)
     local_run = args.local_run_root / run_id
     drive_run = args.drive_experiment_root / run_id
     require_drive_mount(drive_run)
@@ -206,14 +214,7 @@ def main() -> None:
     print(f"[加载] LoRA Adapter：{adapter_path}")
     processor_dir = adapter_path if (adapter_path / "tokenizer_config.json").is_file() else args.model_dir
     processor = AutoProcessor.from_pretrained(str(processor_dir), local_files_only=True)
-    model = Qwen3_5ForConditionalGeneration.from_pretrained(
-        str(args.model_dir),
-        torch_dtype=torch.bfloat16,
-        device_map="auto",
-        attn_implementation="sdpa",
-        local_files_only=True,
-        low_cpu_mem_usage=True,
-    )
+    model = load_qwen_model(args.model_dir, args.finetune_mode, training=False)
     model = PeftModel.from_pretrained(model, str(adapter_path), is_trainable=False)
     model.config.use_cache = True
     model.eval()
@@ -336,6 +337,7 @@ def main() -> None:
         "run_id": run_id,
         "fold": args.fold,
         "model_id": "Qwen/Qwen3.5-9B",
+        **mode_metadata(args.finetune_mode),
         "adapter_path": str(adapter_path),
         "classification": class_metrics,
         "report_generation": report_metrics,
