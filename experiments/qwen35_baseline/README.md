@@ -18,6 +18,12 @@
 - preflight.py：检查 GPU、模型快照、模型加载、LoRA 注入和单图反向传播。
 - drive_sync.py：训练 Checkpoint、最终 Adapter、Processor、日志和测试结果同步到 Google Drive；支持从 Drive 恢复最近的完整 Checkpoint。
 - test_drive_sync.py：本地文件同步单元测试，不需要 GPU 或 Google Drive。
+
+运行单元测试（在仓库根目录）：
+
+~~~bash
+python -m unittest discover -s experiments/qwen35_baseline -p "test_*.py" -v
+~~~
 - requirements-colab.txt：Colab 环境依赖。
 - config.json：当前模型、路径和持久化设置。
 
