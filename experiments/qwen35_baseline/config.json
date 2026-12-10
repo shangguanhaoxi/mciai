@@ -1,0 +1,29 @@
+{
+  "model_id": "Qwen/Qwen3.5-9B",
+  "model_stage": "post-trained-instruct",
+  "hardware": {
+    "platform": "Google Colab",
+    "gpu": "A100",
+    "vram_gib": 40
+  },
+  "precision": "bfloat16",
+  "quantization": null,
+  "lora": {
+    "r": 16,
+    "lora_alpha": 32,
+    "lora_dropout": 0.1,
+    "bias": "none",
+    "target_scope": "all nn.Linear modules under language_model only"
+  },
+  "vision_encoder": {
+    "trainable": false
+  },
+  "mask": {
+    "provided_at_inference": false,
+    "training_only_auxiliary_supervision": true
+  },
+  "classification": {
+    "num_classes": 5
+  },
+  "status": "preflight_only_not_training"
+}
