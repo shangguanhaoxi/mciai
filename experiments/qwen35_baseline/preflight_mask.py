@@ -114,6 +114,20 @@ def main():
     total_loss = outputs.loss + args.mask_loss_weight * aux_loss
     if not torch.isfinite(total_loss):
         raise RuntimeError("联合 SFT + Mask loss 无效。")
+    vision_lora_parameters = [
+        parameter for name, parameter in model.named_parameters()
+        if parameter.requires_grad and "visual" in name.lower() and "lora_" in name.lower()
+    ]
+    if not vision_lora_parameters:
+        raise RuntimeError("没有找到可训练的 Vision LoRA 参数。")
+    mask_only_gradients = torch.autograd.grad(
+        aux_loss, vision_lora_parameters, retain_graph=True, allow_unused=True
+    )
+    if not any(
+        gradient is not None and torch.isfinite(gradient).all() and gradient.abs().sum() > 0
+        for gradient in mask_only_gradients
+    ):
+        raise RuntimeError("Mask loss 本身没有向 Vision LoRA 传播非零梯度。")
     total_loss.backward()
 
     vision_lora_with_grad = [
