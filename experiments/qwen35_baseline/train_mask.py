@@ -268,6 +268,8 @@ class MaskAuxiliaryTrainer(ClassBalancedTrainer):
 def main() -> None:
     args = parse_args()
     args.finetune_mode = validate_finetune_mode(args.finetune_mode)
+    if args.mask_loss_weight <= 0:
+        raise ValueError("--mask-loss-weight 必须大于 0。")
     if not torch.cuda.is_available():
         raise RuntimeError("未检测到 CUDA GPU。请在 Colab 选择支持的 GPU Runtime。")
     if not torch.cuda.is_bf16_supported():
