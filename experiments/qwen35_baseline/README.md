@@ -47,9 +47,9 @@
 模型训练包含两个任务：
 
 - **分类任务：** 392 例全部参与，目标为 ACC/BCA/MEC/PA/Warthin 五分类。
-- **联合生成任务：** 仅使用 needs_manual_check=False 的 320 例，生成 cot_ultrasound_text 对应的超声描述、病理亚型和结构化影像证据摘要。
+- **联合生成任务：** 全部 392 例均参与，生成 cot_ultrasound_text 对应的超声描述、病理亚型和结构化影像证据摘要。
 
-72 条 needs_manual_check=True 的记录仍然参与分类训练，但不会作为报告/证据摘要的联合生成监督目标。
+源 JSON 中的 needs_manual_check 字段不再参与筛选；所有病例均视为已完成检查，不再因该字段排除训练或测试样本。
 
 evidence_summary 由现有 slots 字段构造，是结构化影像观察要点的弱监督目标，不是临床专家标注的病理因果推理。当前数据没有独立的医生判断依据标注，因此本版不能把模型生成的 evidence summary 评价为经过验证的临床解释。
 
@@ -168,7 +168,7 @@ run_experiment.py 会自动挂载 Google Drive。首次运行会将 Drive 中约
 
 默认 run_id：
 
-qwen35_lora_seed42_fold0
+qwen35_lora_v2_seed42_fold0
 
 train.py 会先在 Drive 中查找最近一个完整同步的 Checkpoint，复制回 Colab 本地后传给 trainer.train(resume_from_checkpoint=...)。完整性标记和文件清单检查不通过的 Checkpoint 不会用于恢复。
 
@@ -190,7 +190,7 @@ data/experiments/qwen35_baseline/
 │   ├── metadata/
 │   ├── evaluation/
 │   └── _RUN_STATUS.json
-└── cross_validation_seed42/
+└── cross_validation_v2_seed42/
 ~~~
 
 测试结果包括：
@@ -222,7 +222,7 @@ data/experiments/qwen35_baseline/
 - 字段级 exact accuracy
 - 整体 exact match rate
 
-报告指标只在 needs_manual_check=False 的测试样本上计算。证据摘要指标只反映模型对现有 slots 弱监督目标的复现能力，不等同于临床解释正确性。
+报告指标和证据摘要指标均在全部测试病例上计算。证据摘要指标只反映模型对现有 slots 弱监督目标的复现能力，不等同于临床解释正确性。
 
 ## 10. 独立运行命令
 
