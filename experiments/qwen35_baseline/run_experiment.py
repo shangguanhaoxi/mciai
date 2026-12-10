@@ -18,7 +18,7 @@ from sklearn.metrics import accuracy_score, balanced_accuracy_score, classificat
 
 from data_pipeline import LABELS
 from finetune_config import FINETUNE_MODES, build_cv_dir_name, build_run_id
-from drive_sync import flush_and_unmount_drive, require_drive_mount, write_json
+from drive_sync import require_drive_mount, write_json
 
 
 HERE = Path(__file__).resolve().parent
@@ -47,7 +47,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--eval-limit", type=int, default=0, help="仅用于评估冒烟测试。")
     parser.add_argument("--rebuild-manifest", action="store_true")
     parser.add_argument("--skip-preflight", action="store_true")
-    parser.add_argument("--leave-drive-mounted", action="store_true")
+    parser.add_argument("--leave-drive-mounted", action="store_true", help="兼容旧命令；当前入口始终保持 Drive 挂载。")
     return parser.parse_args()
 
 
@@ -200,7 +200,6 @@ def main() -> None:
     # drive.mount() 只能在 Colab Notebook 的 IPython Kernel 中交互执行。
     # 本文件由 !python 启动为子进程，因此只检查 Notebook 是否已提前挂载 Drive。
     require_drive_mount(EXPERIMENT_ROOT)
-    completed_normally = False
     try:
         if args.rebuild_manifest or not (MANIFEST_DIR / "manifest.csv").is_file():
             run_command([
@@ -264,7 +263,6 @@ def main() -> None:
         if args.all_folds and args.max_train_examples == 0 and args.eval_limit == 0:
             expected_case_count = len(pd.read_csv(MANIFEST_DIR / "manifest.csv"))
             aggregate_cv(args.seed, expected_case_count, args.run_tag, args.finetune_mode)
-        completed_normally = True
     finally:
         # 子进程没有 Colab IPython Kernel，不能调用 drive.flush_and_unmount()。
         # 保持 Drive 挂载；用户在 Notebook 中确认命令结束后再手动刷新/卸载。
