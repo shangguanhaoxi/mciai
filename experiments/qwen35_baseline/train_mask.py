@@ -236,6 +236,18 @@ class MaskAuxiliaryTrainer(ClassBalancedTrainer):
             self._lm_loss_window.clear()
         return super().log(logs, *args, **kwargs)
 
+    def _load_best_model(self):
+        super()._load_best_model()
+        checkpoint = self.state.best_model_checkpoint
+        if checkpoint:
+            decoder_checkpoint = Path(checkpoint) / "mask_decoder.pt"
+            if not decoder_checkpoint.is_file():
+                raise RuntimeError(
+                    f"Best checkpoint 缺少 mask_decoder.pt：{decoder_checkpoint}"
+                )
+            decoder_state = torch.load(decoder_checkpoint, map_location="cpu", weights_only=True)
+            self.mask_decoder.load_state_dict(decoder_state, strict=True)
+
     def save_model(self, output_dir=None, _internal_call=False):
         super().save_model(output_dir=output_dir, _internal_call=_internal_call)
         destination = Path(output_dir or self.args.output_dir)
