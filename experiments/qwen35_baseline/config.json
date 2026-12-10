@@ -7,27 +7,44 @@
     "drive_model_dir": "/content/drive/MyDrive/data/Qwen3.5-9B",
     "local_model_dir": "/content/models/Qwen3.5-9B",
     "drive_experiment_root": "/content/drive/MyDrive/data/experiments/qwen35_baseline",
+    "manifest_dir": "/content/drive/MyDrive/data/experiments/qwen35_baseline/data_manifest",
     "local_run_root": "/content/mciai_runs/qwen35_baseline"
   },
   "precision": "bfloat16",
   "quantization": null,
-  "lora": {
-    "r": 16,
-    "lora_alpha": 32,
-    "lora_dropout": 0.1,
-    "bias": "none",
-    "target_scope": "all nn.Linear modules under language_model only"
-  },
-  "vision_encoder": {"trainable": false},
-  "mask": {"provided_at_inference": false, "training_only_auxiliary_supervision": true},
+  "lora": {"r": 16, "lora_alpha": 32, "lora_dropout": 0.1, "bias": "none", "target_scope": "all nn.Linear modules under language_model only"},
   "classification": {
     "num_classes": 5,
-    "label_names": null,
-    "note": "五分类标签名称及映射需以最终病理标签清单确认，不在此猜测。"
+    "label_to_id": {"ACC": 0, "BCA": 1, "MEC": 2, "PA": 3, "Warthin": 4},
+    "source_case_counts": {"ACC": 17, "BCA": 34, "MEC": 18, "PA": 259, "Warthin": 64},
+    "source_patient_counts": {"ACC": 17, "BCA": 33, "MEC": 16, "PA": 254, "Warthin": 63}
+  },
+  "data": {
+    "case_count": 392,
+    "unique_patient_count": 383,
+    "report_manual_check_count": 72,
+    "report_training_count": 320,
+    "patient_group_key": "匿名患者编号"
+  },
+  "vision_encoder": {"trainable": false},
+  "mask": {
+    "manifest_records_mask_path": true,
+    "consumed_by_this_baseline": false,
+    "note": "Mask is retained for future auxiliary supervision; no aligned mask loss is implemented in this baseline."
+  },
+  "training": {
+    "split": "StratifiedGroupKFold",
+    "folds": 5,
+    "epochs": 3,
+    "batch_size": 1,
+    "gradient_accumulation_steps": 8,
+    "learning_rate": 0.0001,
+    "save_steps": 25
   },
   "persistence": {
     "checkpoint_sync": "after_each_trainer_save",
-    "keep_all_remote_checkpoints_by_default": true,
+    "remote_checkpoints_kept": "last_2_plus_best",
+    "save_optimizer_scheduler_rng": true,
     "save_final_adapter": true,
     "save_processor": true,
     "save_training_metrics": true,
@@ -35,5 +52,5 @@
     "write_run_status_marker": true,
     "flush_and_unmount_drive_after_all_outputs": true
   },
-  "status": "preflight_and_persistence_utilities_only; formal_train_and_evaluate_scripts_pending"
+  "status": "training_and_evaluation_scripts_added; runtime validation on Colab A100 still required"
 }
