@@ -40,3 +40,10 @@ mlruns/
 .DS_Store
 .vscode/
 .idea/
+
+# Private patient-level derived files
+experiments/qwen35_baseline/data_manifest/
+manifest.csv
+manifest.jsonl
+splits.json
+audit_summary.json
