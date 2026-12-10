@@ -51,6 +51,8 @@ def run_command(command: list[str]) -> None:
 
 
 def ensure_model_local() -> None:
+    if not MODEL_DRIVE.is_dir():
+        raise FileNotFoundError(f"Drive 基座模型不存在：{MODEL_DRIVE}")
     required = [
         "config.json",
         "model.safetensors.index.json",
@@ -74,8 +76,6 @@ def ensure_model_local() -> None:
     if snapshot_complete(MODEL_LOCAL):
         print(f"[模型] 本地模型快照已存在且关键文件大小校验通过：{MODEL_LOCAL}")
         return
-    if not MODEL_DRIVE.is_dir():
-        raise FileNotFoundError(f"Drive 基座模型不存在：{MODEL_DRIVE}")
     MODEL_LOCAL.parent.mkdir(parents=True, exist_ok=True)
     if shutil.which("rsync"):
         run_command([
