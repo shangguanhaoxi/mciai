@@ -198,6 +198,15 @@ def main() -> None:
     drive_run = args.drive_experiment_root / run_id
     require_drive_mount(drive_run)
 
+    run_config_path = drive_run / "metadata" / "run_config.json"
+    if run_config_path.is_file():
+        saved_mode = json.loads(run_config_path.read_text(encoding="utf-8")).get("finetune_mode", "bf16_lora")
+        if saved_mode != args.finetune_mode:
+            raise RuntimeError(
+                f"评估模式与训练模式不一致：训练={saved_mode}，当前={args.finetune_mode}。"
+                "请使用训练时相同的 --finetune-mode。"
+            )
+
     adapter_path = args.adapter_path or (drive_run / "final_adapter")
     if not adapter_path.is_dir():
         raise FileNotFoundError(f"最终 Adapter 不存在：{adapter_path}。请先完成 train.py。")
