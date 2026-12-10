@@ -151,6 +151,7 @@ def main() -> None:
     pathology["subtype"] = pathology["病理亚型"].astype(str).str.strip()
     pathology["gland_code"] = pathology["腺体部位"].astype(str).str.strip()
     pathology["malignancy"] = pd.to_numeric(pathology["良恶性"], errors="coerce")
+    pathology["pathology_detail"] = pathology["病理类型"].fillna("").astype(str)
 
     if pathology["case_id"].eq("").any() or pathology["patient_id"].eq("").any():
         raise ValueError("病理表存在空病例编号或空匿名患者编号。")
@@ -246,7 +247,7 @@ def main() -> None:
             "malignancy": int(row.malignancy),
             "subtype": str(row.subtype),
             "label_id": LABEL_TO_ID[str(row.subtype)],
-            "pathology_detail": "" if pd.isna(getattr(row, "病理类型", None)) else str(getattr(row, "病理类型")),
+            "pathology_detail": str(row.pathology_detail),
             "outpatient_text": outpatient_text,
             "report_text": report_text,
             "slots_json": json.dumps(slots, ensure_ascii=False),
@@ -329,7 +330,7 @@ def main() -> None:
         "case_count": int(len(frame)),
         "patient_count": int(frame["patient_id"].nunique()),
         "repeated_patient_count": int((frame.groupby("patient_id").size() > 1).sum()),
-        "repeated_case_record_count": int(frame.groupby("patient_id").size().gt(1).sum()),
+        "repeated_case_record_count": int(frame.groupby("patient_id").size().loc[lambda x: x > 1].sum()),
         "subtype_case_counts": {str(k): int(v) for k, v in frame["subtype"].value_counts().items()},
         "subtype_patient_counts": {
             str(k): int(v) for k, v in frame.drop_duplicates("patient_id")["subtype"].value_counts().items()
