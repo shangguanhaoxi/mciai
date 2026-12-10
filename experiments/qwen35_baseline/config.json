@@ -1,10 +1,12 @@
 {
   "model_id": "Qwen/Qwen3.5-9B",
   "model_stage": "post-trained-instruct",
-  "hardware": {
-    "platform": "Google Colab",
-    "gpu": "A100",
-    "vram_gib": 40
+  "hardware": {"platform": "Google Colab", "gpu": "A100", "vram_gib": 40},
+  "paths": {
+    "drive_data_root": "/content/drive/MyDrive/data",
+    "model_dir": "/content/drive/MyDrive/data/Qwen3.5-9B",
+    "drive_experiment_root": "/content/drive/MyDrive/data/experiments/qwen35_baseline",
+    "local_run_root": "/content/mciai_runs/qwen35_baseline"
   },
   "precision": "bfloat16",
   "quantization": null,
@@ -15,15 +17,22 @@
     "bias": "none",
     "target_scope": "all nn.Linear modules under language_model only"
   },
-  "vision_encoder": {
-    "trainable": false
-  },
-  "mask": {
-    "provided_at_inference": false,
-    "training_only_auxiliary_supervision": true
-  },
+  "vision_encoder": {"trainable": false},
+  "mask": {"provided_at_inference": false, "training_only_auxiliary_supervision": true},
   "classification": {
-    "num_classes": 5
+    "num_classes": 5,
+    "label_names": null,
+    "note": "五分类标签名称及映射需以最终数据清单确认，不在此猜测。"
   },
-  "status": "preflight_only_not_training"
+  "persistence": {
+    "checkpoint_sync": "after_each_trainer_save",
+    "keep_last_n_checkpoints": 2,
+    "save_final_adapter": true,
+    "save_processor": true,
+    "save_training_metrics": true,
+    "save_evaluation_outputs": true,
+    "write_run_status_marker": true,
+    "flush_and_unmount_drive_after_all_outputs": true
+  },
+  "status": "preflight_and_persistence_utilities_only; formal_train_and_evaluate_scripts_pending"
 }
