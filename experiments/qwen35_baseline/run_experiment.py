@@ -32,6 +32,7 @@ LOCAL_RUN_ROOT = Path("/content/mciai_runs/qwen35_baseline")
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="一键运行 Qwen3.5-9B 五折患者级交叉验证实验。")
     parser.add_argument("--seed", type=int, default=42)
+    parser.add_argument("--run-tag", type=str, default="v2", help="运行标识；冒烟测试请使用 smoke，避免与正式实验 Checkpoint 混用。")
     parser.add_argument("--fold", type=int, default=0, help="运行单个 fold，范围 0-4。")
     parser.add_argument("--all-folds", action="store_true", help="依次运行五折交叉验证。")
     parser.add_argument("--epochs", type=float, default=3.0)
@@ -94,12 +95,12 @@ def ensure_model_local() -> None:
         raise RuntimeError(f"模型复制后完整性检查失败：missing={missing}, size_mismatch={mismatched}")
 
 
-def aggregate_cv(seed: int, expected_case_count: int) -> Path:
+def aggregate_cv(seed: int, expected_case_count: int, run_tag: str = "v2") -> Path:
     codes = [x["code"] for x in LABELS]
     class_frames = []
     joint_frames = []
     for fold in range(5):
-        run_id = f"qwen35_lora_v2_seed{seed}_fold{fold}"
+        run_id = f"qwen35_lora_{run_tag}_seed{seed}_fold{fold}"
         evaluation = EXPERIMENT_ROOT / run_id / "evaluation"
         class_file = evaluation / "classification_predictions.csv"
         if not class_file.is_file():
@@ -138,7 +139,7 @@ def aggregate_cv(seed: int, expected_case_count: int) -> Path:
         "note": "病例级 pooled 五折结果；患者级分组，所有病例恰好作为测试集一次。",
     }
 
-    output = EXPERIMENT_ROOT / f"cross_validation_v2_seed{seed}"
+    output = EXPERIMENT_ROOT / f"cross_validation_{run_tag}_seed{seed}"
     output.mkdir(parents=True, exist_ok=True)
     combined.to_csv(output / "classification_predictions.csv", index=False, encoding="utf-8-sig")
     pd.DataFrame(matrix, index=[f"true_{x}" for x in codes], columns=[f"pred_{x}" for x in codes]).to_csv(
@@ -217,7 +218,7 @@ def main() -> None:
 
         folds = list(range(5)) if args.all_folds else [args.fold]
         for fold in folds:
-            run_id = f"qwen35_lora_v2_seed{args.seed}_fold{fold}"
+            run_id = f"qwen35_lora_{args.run_tag}_seed{args.seed}_fold{fold}"
             run_command([
                 sys.executable, str(HERE / "train.py"),
                 "--model-dir", str(MODEL_LOCAL),
@@ -250,7 +251,7 @@ def main() -> None:
 
         if args.all_folds and args.max_train_examples == 0 and args.eval_limit == 0:
             expected_case_count = len(pd.read_csv(MANIFEST_DIR / "manifest.csv"))
-            aggregate_cv(args.seed, expected_case_count)
+            aggregate_cv(args.seed, expected_case_count, args.run_tag)
         completed_normally = True
     finally:
         if not args.leave_drive_mounted:
