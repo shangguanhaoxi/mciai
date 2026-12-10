@@ -7,6 +7,7 @@ from __future__ import annotations
 import argparse
 import json
 import re
+import shutil
 from pathlib import Path
 from typing import Any
 
@@ -286,6 +287,8 @@ def main() -> None:
             print(f"[联合输出] {index}/{len(report_records)}")
 
     local_eval = local_run / "evaluation"
+    if local_eval.exists():
+        shutil.rmtree(local_eval)
     local_eval.mkdir(parents=True, exist_ok=True)
     pd.DataFrame(classification_predictions).to_csv(
         local_eval / "classification_predictions.csv", index=False, encoding="utf-8-sig"
