@@ -3,7 +3,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from data_pipeline import LABELS, LABEL_TO_ID, evidence_payload, gland_name, make_target
+from data_pipeline import LABELS, LABEL_TO_ID, build_task_examples, evidence_payload, gland_name, make_target
 from build_manifest import build_splits, load_json_records, norm_id
 import pandas as pd
 
@@ -36,6 +36,16 @@ class DataPipelineTests(unittest.TestCase):
         self.assertEqual(joint["tumor_subtype"], "PA")
         self.assertEqual(joint["ultrasound_report"], "灰阶超声示病灶呈低回声。")
         self.assertEqual(joint["evidence_summary"]["echo_level"], "低回声")
+
+    def test_joint_task_includes_records_regardless_of_legacy_flags(self):
+        records = [
+            {"case_id": "case_flagged", "report_eligible": False, "needs_manual_check": True},
+            {"case_id": "case_unflagged", "report_eligible": True, "needs_manual_check": False},
+        ]
+        examples = build_task_examples(records, include_joint=True)
+        self.assertEqual(len(examples), 4)
+        joint_case_ids = [x["record"]["case_id"] for x in examples if x["task"] == "joint"]
+        self.assertEqual(joint_case_ids, ["case_flagged", "case_unflagged"])
 
     def test_gland_names(self):
         self.assertEqual(gland_name("PG"), "腮腺")
