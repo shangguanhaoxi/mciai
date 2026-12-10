@@ -303,3 +303,8 @@ evaluate.py 默认在评估结束后刷新并卸载 Drive。不要在训练/测�
 5. 多图像、多帧或多 ROI 的病例级聚合。
 
 本工程是第一阶段可运行的 Qwen3.5 多模态 SFT baseline，不应将其描述为已经实现完整 MCIAI 方法。
+
+
+## 训练集拟合诊断
+
+`evaluate.py` 支持 `--split train`、`--split validation` 和 `--split test`。默认仍为 `test`；训练集诊断结果保存到独立的 `evaluation_train` 目录，不覆盖测试结果。训练集指标是 in-sample 拟合诊断，不作为泛化性能报告。
