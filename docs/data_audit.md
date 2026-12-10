@@ -1,54 +1,52 @@
-# Data audit
+# 数据审计与训练前检查
 
-## Drive inventory observed
+## 当前 Google Drive 数据目录
 
-The shared Drive folder is accessible. Its top-level contents include:
-- A case-organized image/annotation directory.
-- An outpatient first-visit information directory with an Excel table and a JSON export.
-- An ultrasound-report directory with an Excel table and a JSON export.
-- A pathology reference workbook.
+项目数据位于 Google Drive 的 data 目录。当前可见的主要内容包括：
+- 重新标注_按编号整理：按病例编号组织的图像及分割标注文件。
+- 门诊信息-gemini：门诊初诊文本的 Excel 和 JSON 导出。
+- 超声报告文字版本-Gemini：超声报告文本的 Excel 和 JSON 导出。
+- 病理资料.xlsx：病理资料工作簿。
+- Qwen3.5-9B：Qwen3.5-9B Post-trained / Instruct 基座模型完整快照。
+- experiments：训练、验证、测试的持久化结果目录。
 
-A sample case directory contains an NRRD image, an NRRD segmentation file, and a PNG image. This is an inventory observation only; the exact role of each asset in the model input must be confirmed before preprocessing is implemented.
+当前已核对的 Drive 文件：
+- 门诊信息目录：门诊初诊文本_gemini.xlsx、outpatient_gemini_392.json。
+- 超声报告目录：ultrasound_cot_clean_392_v3.xlsx、ultrasound_cot_clean_392_v3.json。
+- 抽查病例目录 110108 和 111856，均包含对应的 .nrrd、.seg.nrrd 和 CDFI_224.png 文件。
 
-## Required checks before training
+## 已确认的数据使用约定
 
-- [ ] Enumerate all files and record file types, sizes, and checksums where available.
-- [ ] Establish the authoritative case identifier and join rules across all tables and image folders.
-- [ ] Confirm whether multiple folder suffixes or acquisitions belong to one patient; keep all records from one patient in the same split.
-- [ ] Confirm which image file is the intended ultrasound input (ROI, full frame, or another derived image).
-- [ ] Confirm the spatial relationship and coordinate conventions between each image and its segmentation.
-- [ ] Validate image/mask dimensions, orientation, spacing, and non-empty mask coverage.
-- [ ] Confirm the authoritative pathology subtype labels and map them to the six working classes.
-- [ ] Quantify missing fields and report-text availability without treating missing values as negative findings.
-- [ ] Check for leakage between input text, report targets, pathology labels, and derived annotations.
-- [ ] Produce a de-identified manifest containing only the minimum fields required for reproducible experiments.
+以下内容以 2026 年 12 月 10 日的项目交接说明及当前任务确认为准：
 
-## Important data semantics
+1. 共有 392 例病例，392 例均有 CDFI_*.png；该 PNG 是模型实际使用的超声图像输入。
+2. 分割 Mask 只在训练阶段使用，不作为模型推理阶段的输入。
+3. 当前分类任务为五分类；不常见类别已从当前任务中删除。最终五个类别名称及编码必须从最新病理标签清单核实，不得沿用旧版六分类标签。
+4. 模型输入包括门诊初诊文本和 CDFI 超声图像；模型输出包括超声报告、肿瘤亚型分类和判断依据。
+5. 初诊信息中的明确阴性值与未记录值必须区分。缺失或未记录不能编码成阴性。
+6. 同一患者的所有病例记录或多张图像必须放在同一个数据划分中，训练/验证/测试均以患者为分组单位。
 
-Missing or unrecorded values must remain distinct from explicit negative findings. In particular, a value meaning "no" must not be used to encode an unrecorded field.
+## 训练前必须完成的检查
 
-The train/validation/test split must be performed at patient level, not image or row level.
+- [ ] 确定病例号、图像文件夹、门诊表、超声报告表和病理表之间的权威关联规则。
+- [ ] 确认同一患者存在多个病例号、后缀或多次采集时的患者级分组键。
+- [ ] 从最新病理资料中提取最终五分类标签名称、标签编码和每类病例数。
+- [ ] 确认 392 例中每例恰好对应的 CDFI_*.png 文件；记录缺失、重复和异常图像。
+- [ ] 核对 CDFI_*.png 与对应病例目录、病理标签及超声报告的关联。
+- [ ] 检查 NRRD 图像与 .seg.nrrd 的空间尺寸、方向、spacing 和非空 Mask 覆盖率，明确训练辅助监督的坐标映射。
+- [ ] 统计初诊字段缺失率，并保持“明确没有”和“未记录”的语义差异。
+- [ ] 检查超声报告目标文本的固定结构、字段缺失和异常样本。
+- [ ] 检查输入初诊文本、超声报告目标和病理标签之间是否存在标签泄漏。
+- [ ] 生成仅包含去标识化病例键和必要字段的可复现实验 Manifest。
 
-## Data handling
+## 仍未解决的关键问题
 
-Do not copy source records, images, masks, pathology workbooks, or patient-level manifests into Git. Keep them in the approved access-controlled storage location and mount or download them only in an authorized runtime.
+1. **患者级关联键**：392 个病例不等于 392 名独立患者。必须从医院数据和病例编号规则确定患者级分组键，防止同一患者跨训练集和测试集。
+2. **五分类标签映射**：旧版配置曾列出六类；当前实验已改为五分类，但确切五个类别名称和编码仍需从最新病理清单核实。
+3. **Mask 辅助监督实现**：Mask 已确定只在训练阶段使用，但具体辅助损失、监督层级以及 CDFI 图像与 NRRD/Mask 的空间映射仍需实现前验证。
+4. **报告生成目标**：需确定训练时采用的最终超声报告文本字段、清洗规则和固定输出结构。
+5. **初诊文本与图像配对**：需要以病例关联表为准核对，不可仅凭文件名相似或记录数相等推断一一对应。
 
+## 数据安全
 
-## Snapshot from the initial connection check (2026-12-10)
-
-- The image/annotation directory contains 392 case-number folders and three additional top-level files (two Python utilities and one Excel index).
-- The outpatient JSON export contains 392 records. Its record fields include `病例号` and `门诊初诊文本`.
-- The ultrasound JSON export contains 392 records. Its record fields include `编号`, `slots`, `eval_labels`, `cot_ultrasound_text`, `flags`, and `raw_findings`.
-- The outpatient Excel export exposes a case-number column and a natural-language first-visit text column.
-- The ultrasound Excel export contains structured ultrasound descriptors, evaluation flags, CDFI-related fields, and raw findings.
-- A sampled case folder contains an `.nrrd` file, a `.seg.nrrd` file, and a PNG whose filename begins with `CDFI_`.
-
-The counts above are directory/record counts, not a verified count of unique patients or a verified one-to-one join. Do not infer patient count or image-label pairing from equal totals alone.
-
-## Open questions
-
-1. Confirm whether the `CDFI_*.png` files are the intended model input images, additional Doppler images, or previews of the NRRD source data. The current task specification describes an ultrasound image plus its tumor mask; the exact pairing and image modality remain to be confirmed.
-2. Confirm whether the NRRD image and segmentation are the authoritative image-mask pair and whether they are 2D or 3D.
-3. Confirm the intended report target fields and whether CDFI descriptors are target text only or also available model inputs.
-
-Two existing utility scripts in the image directory use hard-coded Windows paths. Treat them as reference utilities only; refactor paths into configuration/CLI arguments before reuse.
+原始病例图像、Mask、病理工作簿、患者级清单、模型权重、LoRA Adapter、Checkpoint 和预测结果不得提交到 GitHub。GitHub 仅保存代码和不含患者信息的配置。所有实验产物保存到受控 Google Drive 目录。
