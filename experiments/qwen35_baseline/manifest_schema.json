@@ -1,0 +1,32 @@
+{
+  "description": "Patient-level private manifest generated on Colab from the Drive source tables and image folders. Never commit a populated manifest to GitHub.",
+  "case_record_fields": {
+    "case_id": "Exact 病理表编号; suffixes such as -1/-2 are preserved.",
+    "patient_id": "匿名患者编号; used as the grouping key for all data splits.",
+    "gland_code": "PG or SMG.",
+    "gland_name": "腮腺 or 颌下腺.",
+    "malignancy": "0 benign, 1 malignant.",
+    "subtype": "ACC, BCA, MEC, PA, Warthin.",
+    "label_id": "Stable integer 0..4 defined in label_mapping.json.",
+    "outpatient_text": "Natural-language outpatient first-visit text.",
+    "report_text": "cot_ultrasound_text from ultrasound_cot_clean_392_v3.json.",
+    "slots_json": "Structured ultrasound observation slots; used only to build weakly supervised evidence_summary.",
+    "needs_manual_check": "Source report flag; true records are excluded from joint report/evidence training and report evaluation.",
+    "report_eligible": "Boolean inverse of needs_manual_check.",
+    "image_path": "Absolute path to the unique CDFI_*.png found in the exact case folder.",
+    "mask_path": "Expected <case_id>.seg.nrrd path; recorded but not consumed by this baseline.",
+    "volume_path": "Expected <case_id>.nrrd path; recorded but not consumed by this baseline."
+  },
+  "training_tasks": {
+    "classification": "One sample per case, all 392 cases.",
+    "joint_generation": "One sample per report_eligible case; current source count is 320.",
+    "joint_target_keys": ["ultrasound_report", "tumor_subtype", "evidence_summary"],
+    "evidence_summary_semantics": "Weakly supervised structured image-observation summary derived from slots; not clinician-annotated causal diagnostic reasoning."
+  },
+  "split": {
+    "method": "StratifiedGroupKFold",
+    "n_splits": 5,
+    "group_key": "patient_id",
+    "validation": "A second patient-grouped 4-fold split within each outer training fold; one inner fold is used for validation."
+  }
+}
