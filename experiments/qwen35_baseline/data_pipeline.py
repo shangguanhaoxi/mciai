@@ -133,8 +133,21 @@ def apply_chat_template(processor: Any, messages: list[dict[str, Any]], add_gene
         return processor.apply_chat_template(messages, **kwargs)
 
 
+def build_task_examples(
+    records: list[dict[str, Any]],
+    include_joint: bool = True,
+) -> list[dict[str, Any]]:
+    """为每例构建分类任务，并默认构建联合报告/证据生成任务；不读取质检标记。"""
+    examples: list[dict[str, Any]] = []
+    for record in records:
+        examples.append({"record": record, "task": "classify"})
+        if include_joint:
+            examples.append({"record": record, "task": "joint"})
+    return examples
+
+
 class MultimodalSFTDataset(Dataset):
-    """每例一个分类样本；仅通过人工复核的报告再增加一个联合生成样本。"""
+    """每例同时构建一个分类样本和一个联合报告/证据生成样本。"""
 
     def __init__(
         self,
@@ -145,12 +158,7 @@ class MultimodalSFTDataset(Dataset):
     ) -> None:
         self.processor = processor
         self.max_length = int(max_length)
-        self.examples: list[dict[str, Any]] = []
-        for record in records:
-            self.examples.append({"record": record, "task": "classify"})
-            eligible = bool(record.get("report_eligible", False))
-            if include_joint and eligible:
-                self.examples.append({"record": record, "task": "joint"})
+        self.examples = build_task_examples(records, include_joint=include_joint)
         self.class_ids = [
             LABEL_TO_ID[str(item["record"]["subtype"]).strip()]
             for item in self.examples
