@@ -9,3 +9,4 @@ numpy>=1.26,<3.0
 pandas>=2.2,<4.0
 openpyxl>=3.1,<4.0
 scikit-learn>=1.5,<2.0
+bitsandbytes>=0.46.1
