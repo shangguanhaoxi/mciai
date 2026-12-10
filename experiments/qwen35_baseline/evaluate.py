@@ -249,7 +249,7 @@ def main() -> None:
             "predicted_label": prediction,
             "raw_generation": raw,
         })
-        if index % 10 == 0 or index == len(test_records):
+        if index % 10 == 0 or index == len(eval_records):
             print(f"[分类] {index}/{len(eval_records)}")
 
     class_metrics = classification_metrics(eval_records, classification_predictions)
