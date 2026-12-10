@@ -20,12 +20,10 @@ import transformers
 import peft
 from torch.utils.data import DataLoader, WeightedRandomSampler
 from peft import LoraConfig, get_peft_model
-from transformers import (
-    AutoProcessor,
-    Qwen3_5ForConditionalGeneration,
-    Trainer,
-    TrainingArguments,
-)
+from transformers import AutoProcessor, Trainer, TrainingArguments
+
+from finetune_config import build_run_id, mode_metadata, validate_finetune_mode
+from model_utils import find_language_linear_targets, load_qwen_model, prepare_model_for_finetuning
 
 from data_pipeline import LABELS, LABEL_TO_ID, MultimodalCollator, MultimodalSFTDataset
 from drive_sync import (
@@ -58,6 +56,10 @@ def parse_args() -> argparse.Namespace:
     )
     parser.add_argument("--local-run-root", type=Path, default=Path("/content/mciai_runs/qwen35_baseline"))
     parser.add_argument("--run-id", type=str, default=None)
+    parser.add_argument(
+        "--finetune-mode", choices=("bf16_lora", "4bit_qlora"), default="bf16_lora",
+        help="bf16_lora：非量化 BF16 LoRA；4bit_qlora：NF4 双重量化 QLoRA。",
+    )
     parser.add_argument("--fold", type=int, default=0)
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--epochs", type=float, default=3.0)
@@ -130,21 +132,6 @@ def load_fold_records(
     return train_records, val_records, test_records
 
 
-def find_language_linear_targets(model: torch.nn.Module) -> list[str]:
-    """只对语言模型 Linear 层注入 LoRA，避免把视觉编码器一并微调。"""
-    targets = []
-    for name, module in model.named_modules():
-        lowered = name.lower()
-        is_language = "language_model" in lowered
-        is_vision = any(x in lowered for x in ("visual", "vision_tower", "vision_model", "vision_encoder"))
-        if name and isinstance(module, torch.nn.Linear) and is_language and not is_vision and not lowered.endswith("lm_head"):
-            targets.append(name)
-    targets = sorted(set(targets))
-    if not targets:
-        raise RuntimeError("未找到 language_model 内的 Linear 层，拒绝对整个多模态模型盲目注入 LoRA。")
-    return targets
-
-
 class ClassBalancedTrainer(Trainer):
     """按类别逆平方根频率采样，缓解五分类长尾；每轮样本数保持不变。"""
 
@@ -180,8 +167,9 @@ class ClassBalancedTrainer(Trainer):
 
 def main() -> None:
     args = parse_args()
+    args.finetune_mode = validate_finetune_mode(args.finetune_mode)
     if not torch.cuda.is_available():
-        raise RuntimeError("未检测到 CUDA GPU。请在 Colab 选择 A100 Runtime。")
+        raise RuntimeError("未检测到 CUDA GPU。请在 Colab 选择支持的 GPU Runtime。")
     if not torch.cuda.is_bf16_supported():
         raise RuntimeError("当前 GPU 不支持 BF16。")
 
@@ -194,7 +182,7 @@ def main() -> None:
     if not args.manifest.is_file() or not args.splits.is_file():
         raise FileNotFoundError("Manifest 或 splits.json 不存在，请先运行 build_manifest.py。")
 
-    run_id = args.run_id or f"qwen35_lora_v2_seed{args.seed}_fold{args.fold}"
+    run_id = args.run_id or build_run_id(args.finetune_mode, "v2", args.seed, args.fold)
     local_run = args.local_run_root / run_id
     drive_run = args.drive_experiment_root / run_id
     local_run.mkdir(parents=True, exist_ok=True)
@@ -217,23 +205,14 @@ def main() -> None:
 
     print("[加载] 正在加载 AutoProcessor……")
     processor = AutoProcessor.from_pretrained(str(args.model_dir), local_files_only=True)
-    print("[加载] 正在加载 Qwen3.5-9B BF16 基座模型……")
-    model = Qwen3_5ForConditionalGeneration.from_pretrained(
-        str(args.model_dir),
-        torch_dtype=torch.bfloat16,
-        device_map="auto",
-        attn_implementation="sdpa",
-        local_files_only=True,
-        low_cpu_mem_usage=True,
-    )
+    print(f"[加载] 正在加载 Qwen3.5-9B，微调模式：{args.finetune_mode}……")
+    model = load_qwen_model(args.model_dir, args.finetune_mode, training=True)
     model.config.use_cache = False
-    for parameter in model.parameters():
-        parameter.requires_grad = False
-    if hasattr(model, "enable_input_require_grads"):
-        model.enable_input_require_grads()
+    model = prepare_model_for_finetuning(model, args.finetune_mode)
 
-    target_modules = find_language_linear_targets(model)
-    print(f"[LoRA] 将在 {len(target_modules)} 个语言模型 Linear 层注入 LoRA。")
+    target_modules = find_language_linear_targets(model, args.finetune_mode)
+    adapter_name = "QLoRA" if args.finetune_mode == "4bit_qlora" else "LoRA"
+    print(f"[{adapter_name}] 将在 {len(target_modules)} 个语言模型 Linear 层注入 Adapter。")
     lora_config = LoraConfig(
         task_type="CAUSAL_LM",
         target_modules=target_modules,
@@ -274,6 +253,7 @@ def main() -> None:
         "peft_version": peft.__version__,
         "python_version": platform.python_version(),
         "gpu": torch.cuda.get_device_name(0),
+        **mode_metadata(args.finetune_mode),
         "precision": "bfloat16",
         "lora": {
             "r": args.lora_r,
@@ -303,6 +283,7 @@ def main() -> None:
             "train_joint_generation_case_count": len(train_records),
             "label_mapping": LABELS,
             "mask_used_by_this_baseline": False,
+            "finetune_mode": args.finetune_mode,
         },
     }
     metadata_dir = local_run / "metadata"
