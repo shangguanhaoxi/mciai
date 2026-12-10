@@ -4,7 +4,8 @@
   "hardware": {"platform": "Google Colab", "gpu": "A100", "vram_gib": 40},
   "paths": {
     "drive_data_root": "/content/drive/MyDrive/data",
-    "model_dir": "/content/drive/MyDrive/data/Qwen3.5-9B",
+    "drive_model_dir": "/content/drive/MyDrive/data/Qwen3.5-9B",
+    "local_model_dir": "/content/models/Qwen3.5-9B",
     "drive_experiment_root": "/content/drive/MyDrive/data/experiments/qwen35_baseline",
     "local_run_root": "/content/mciai_runs/qwen35_baseline"
   },
@@ -22,11 +23,11 @@
   "classification": {
     "num_classes": 5,
     "label_names": null,
-    "note": "五分类标签名称及映射需以最终数据清单确认，不在此猜测。"
+    "note": "五分类标签名称及映射需以最终病理标签清单确认，不在此猜测。"
   },
   "persistence": {
     "checkpoint_sync": "after_each_trainer_save",
-    "keep_last_n_checkpoints": 2,
+    "keep_all_remote_checkpoints_by_default": true,
     "save_final_adapter": true,
     "save_processor": true,
     "save_training_metrics": true,
