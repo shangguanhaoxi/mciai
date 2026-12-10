@@ -17,7 +17,10 @@ import transformers
 import peft
 from PIL import Image
 from peft import LoraConfig, get_peft_model
-from transformers import AutoProcessor, Qwen3_5ForConditionalGeneration
+from transformers import AutoProcessor
+
+from finetune_config import mode_metadata, validate_finetune_mode
+from model_utils import find_language_linear_targets, load_qwen_model, prepare_model_for_finetuning
 
 
 MODEL_ID = "Qwen/Qwen3.5-9B"
@@ -48,7 +51,11 @@ LORA_CONFIG = {
 
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(
-        description="检查 Qwen3.5-9B 权重，并验证 BF16 + LoRA 的图文前向/反向传播。"
+        description="检查 Qwen3.5-9B 权重，并验证指定微调模式的图文前向/反向传播。"
+    )
+    parser.add_argument(
+        "--finetune-mode", choices=("bf16_lora", "4bit_qlora"), default="bf16_lora",
+        help="bf16_lora 或 4bit_qlora。",
     )
     parser.add_argument(
         "--model-dir",
@@ -129,38 +136,6 @@ def check_model_snapshot(model_dir: Path) -> dict[str, Any]:
         "missing_files": [],
         "weight_shards_gib": round(total_gib, 3),
     }
-
-
-def find_language_linear_targets(model: nn.Module) -> list[str]:
-    """仅选择语言模型内的 Linear 层，不把视觉编码器纳入 LoRA。"""
-    targets: list[str] = []
-
-    for name, module in model.named_modules():
-        lowered = name.lower()
-        is_language_module = "language_model" in lowered
-        is_vision_module = any(
-            marker in lowered
-            for marker in ("visual", "vision_tower", "vision_model", "vision_encoder")
-        )
-        is_output_head = lowered.endswith("lm_head")
-
-        if (
-            name
-            and isinstance(module, nn.Linear)
-            and is_language_module
-            and not is_vision_module
-            and not is_output_head
-        ):
-            targets.append(name)
-
-    if not targets:
-        top_level = list(dict.fromkeys(name.split(".")[0] for name, _ in model.named_modules() if name))
-        raise RuntimeError(
-            "没有找到语言模型中的 Linear 模块，拒绝自动对整个多模态模型添加 LoRA。\n"
-            f"模型顶层模块：{top_level[:30]}"
-        )
-
-    return sorted(set(targets))
 
 
 def build_messages(image: Image.Image) -> list[dict[str, Any]]:
@@ -273,10 +248,10 @@ def run_image_backward_smoke(
 
 def main() -> None:
     args = parse_args()
+    args.finetune_mode = validate_finetune_mode(args.finetune_mode)
     report: dict[str, Any] = {
         "model_id": MODEL_ID,
-        "precision": "bfloat16",
-        "quantization": None,
+        **mode_metadata(args.finetune_mode),
         "lora": LORA_CONFIG,
     }
 
@@ -289,16 +264,10 @@ def main() -> None:
         local_files_only=True,
     )
 
-    print("[加载] 正在加载 Qwen3.5-9B（BF16，非量化）……")
-    model = Qwen3_5ForConditionalGeneration.from_pretrained(
-        str(args.model_dir),
-        torch_dtype=torch.bfloat16,
-        device_map="auto",
-        attn_implementation="sdpa",
-        local_files_only=True,
-        low_cpu_mem_usage=True,
-    )
+    print(f"[加载] 正在加载 Qwen3.5-9B（{args.finetune_mode}）……")
+    model = load_qwen_model(args.model_dir, args.finetune_mode, training=True)
     model.config.use_cache = False
+    model = prepare_model_for_finetuning(model, args.finetune_mode)
 
     architectures = getattr(model.config, "architectures", None)
     print(f"[模型] model_type   : {model.config.model_type}")
@@ -308,8 +277,8 @@ def main() -> None:
     for parameter in model.parameters():
         parameter.requires_grad = False
 
-    target_modules = find_language_linear_targets(model)
-    print(f"[LoRA] 语言模型 Linear 目标模块数：{len(target_modules)}")
+    target_modules = find_language_linear_targets(model, args.finetune_mode)
+    print(f"[Adapter] 语言模型 Linear 目标模块数：{len(target_modules)}")
     print("[LoRA] 目标模块示例：")
     for name in target_modules[:20]:
         print(f"  - {name}")
