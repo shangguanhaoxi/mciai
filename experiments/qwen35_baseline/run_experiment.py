@@ -63,8 +63,16 @@ def ensure_model_local() -> None:
         "preprocessor_config.json",
         "chat_template.jinja",
     ]
-    if MODEL_LOCAL.is_dir() and all((MODEL_LOCAL / x).is_file() for x in required):
-        print(f"[模型] 本地模型快照已存在：{MODEL_LOCAL}")
+    def snapshot_complete(path: Path) -> bool:
+        if not path.is_dir() or not all((path / name).is_file() for name in required):
+            return False
+        return all(
+            (path / name).stat().st_size == (MODEL_DRIVE / name).stat().st_size
+            for name in required
+        )
+
+    if snapshot_complete(MODEL_LOCAL):
+        print(f"[模型] 本地模型快照已存在且关键文件大小校验通过：{MODEL_LOCAL}")
         return
     if not MODEL_DRIVE.is_dir():
         raise FileNotFoundError(f"Drive 基座模型不存在：{MODEL_DRIVE}")
@@ -77,11 +85,16 @@ def ensure_model_local() -> None:
     else:
         shutil.copytree(MODEL_DRIVE, MODEL_LOCAL, dirs_exist_ok=True)
     missing = [x for x in required if not (MODEL_LOCAL / x).is_file()]
-    if missing:
-        raise RuntimeError(f"模型复制后仍缺少文件：{missing}")
+    mismatched = [
+        x for x in required
+        if (MODEL_LOCAL / x).is_file()
+        and (MODEL_LOCAL / x).stat().st_size != (MODEL_DRIVE / x).stat().st_size
+    ]
+    if missing or mismatched:
+        raise RuntimeError(f"模型复制后完整性检查失败：missing={missing}, size_mismatch={mismatched}")
 
 
-def aggregate_cv(seed: int) -> Path:
+def aggregate_cv(seed: int, expected_case_count: int) -> Path:
     codes = [x["code"] for x in LABELS]
     class_frames = []
     joint_frames = []
@@ -99,8 +112,10 @@ def aggregate_cv(seed: int) -> Path:
     combined = pd.concat(class_frames, ignore_index=True)
     if combined["case_id"].duplicated().any():
         raise RuntimeError("五折测试预测中出现重复病例，检查 splits.json 是否正确。")
-    if len(combined) != 392:
-        raise RuntimeError(f"五折预测未覆盖 392 例：当前 {len(combined)} 例。")
+    if len(combined) != expected_case_count:
+        raise RuntimeError(
+            f"五折预测未覆盖 Manifest 中的 {expected_case_count} 例：当前 {len(combined)} 例。"
+        )
 
     y_true = combined["true_label"].astype(str).tolist()
     y_pred = combined["predicted_label"].astype(str).tolist()
@@ -228,7 +243,8 @@ def main() -> None:
             run_command(eval_command)
 
         if args.all_folds and args.max_train_examples == 0 and args.eval_limit == 0:
-            aggregate_cv(args.seed)
+            expected_case_count = len(pd.read_csv(MANIFEST_DIR / "manifest.csv"))
+            aggregate_cv(args.seed, expected_case_count)
         completed_normally = True
     finally:
         if not args.leave_drive_mounted:
