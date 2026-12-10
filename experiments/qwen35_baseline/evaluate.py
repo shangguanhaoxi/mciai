@@ -39,7 +39,7 @@ from drive_sync import (
     finalize_run,
     flush_and_unmount_drive,
     require_drive_mount,
-    sync_evaluation_results,
+    sync_directory_to_drive,
     write_json,
 )
 from train import load_fold_records, load_manifest_records
@@ -71,6 +71,8 @@ def parse_args() -> argparse.Namespace:
     )
     parser.add_argument("--adapter-path", type=Path, default=None)
     parser.add_argument("--fold", type=int, default=0)
+    parser.add_argument("--split", choices=("train", "validation", "test"), default="test",
+                        help="选择评估的数据划分；train 结果属于训练集拟合诊断，不代表泛化性能。")
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--max-new-tokens-classify", type=int, default=16)
     parser.add_argument("--max-new-tokens-joint", type=int, default=512)
@@ -212,13 +214,19 @@ def main() -> None:
         raise FileNotFoundError(f"最终 Adapter 不存在：{adapter_path}。请先完成 train.py。")
 
     records = load_manifest_records(args.manifest)
-    _, _, test_records = load_fold_records(records, args.splits, args.fold)
+    train_records, validation_records, test_records = load_fold_records(records, args.splits, args.fold)
+    split_records = {
+        "train": train_records,
+        "validation": validation_records,
+        "test": test_records,
+    }
+    eval_records = split_records[args.split]
     if args.limit > 0:
-        test_records = test_records[: args.limit]
-    if not test_records:
-        raise RuntimeError("测试集为空。")
+        eval_records = eval_records[: args.limit]
+    if not eval_records:
+        raise RuntimeError(f"{args.split} 数据集为空。")
 
-    print(f"[数据] fold={args.fold} test_cases={len(test_records)}")
+    print(f"[数据] fold={args.fold} split={args.split} cases={len(eval_records)}")
     print(f"[加载] 基座模型：{args.model_dir}")
     print(f"[加载] LoRA Adapter：{adapter_path}")
     processor_dir = adapter_path if (adapter_path / "tokenizer_config.json").is_file() else args.model_dir
@@ -230,7 +238,7 @@ def main() -> None:
 
     # 任务一：全部测试病例进行分类，报告质量标记不影响病理标签评估。
     classification_predictions: list[dict[str, Any]] = []
-    for index, record in enumerate(test_records, start=1):
+    for index, record in enumerate(eval_records, start=1):
         raw = generate_one(model, processor, record, "classify", args.max_new_tokens_classify)
         prediction = parse_label(raw)
         classification_predictions.append({
@@ -242,12 +250,12 @@ def main() -> None:
             "raw_generation": raw,
         })
         if index % 10 == 0 or index == len(test_records):
-            print(f"[分类] {index}/{len(test_records)}")
+            print(f"[分类] {index}/{len(eval_records)}")
 
-    class_metrics = classification_metrics(test_records, classification_predictions)
+    class_metrics = classification_metrics(eval_records, classification_predictions)
 
     # 任务二：在全部测试病例上评估联合报告和影像证据摘要，不使用历史质检标记筛选。
-    report_records = list(test_records)
+    report_records = list(eval_records)
     if args.limit > 0:
         report_records = report_records[: args.limit]
     joint_predictions: list[dict[str, Any]] = []
@@ -296,7 +304,8 @@ def main() -> None:
         if index % 10 == 0 or index == len(report_records):
             print(f"[联合输出] {index}/{len(report_records)}")
 
-    local_eval = local_run / "evaluation"
+    evaluation_dir_name = "evaluation" if args.split == "test" else f"evaluation_{args.split}"
+    local_eval = local_run / evaluation_dir_name
     if local_eval.exists():
         shutil.rmtree(local_eval)
     local_eval.mkdir(parents=True, exist_ok=True)
@@ -321,13 +330,14 @@ def main() -> None:
             local_eval / "joint_predictions.csv", index=False, encoding="utf-8-sig"
         )
     report_metrics = {
-        "test_case_count": len(report_records),
+        f"{args.split}_case_count": len(report_records),
         "char_rouge_l_mean": float(np.mean(report_scores)) if report_scores else None,
         "joint_json_parse_count": int(sum(x["json_parse_success"] for x in joint_predictions)),
         "joint_label_accuracy": float(np.mean([
             x["true_label"] == x["joint_predicted_label"] for x in joint_predictions
         ])) if joint_predictions else None,
-        "note": "全部测试病例均参与报告和证据摘要评估。",
+        "split": args.split,
+        "note": f"该指标仅描述 {args.split} 划分上的生成结果。",
     }
     evidence_metrics = {
         "parsed_count": evidence_parsed,
@@ -345,6 +355,7 @@ def main() -> None:
     summary = {
         "run_id": run_id,
         "fold": args.fold,
+        "evaluation_split": args.split,
         "model_id": "Qwen/Qwen3.5-9B",
         **mode_metadata(args.finetune_mode),
         "adapter_path": str(adapter_path),
@@ -354,18 +365,19 @@ def main() -> None:
     }
     write_json(local_eval / "evaluation_summary.json", summary)
 
-    sync_evaluation_results(local_eval, drive_run)
-    finalize_run(
-        local_run_dir=local_run,
-        drive_run_dir=drive_run,
-        status="completed",
-        metadata={
-            "fold": args.fold,
-            "classification_macro_f1": class_metrics["macro_f1"],
-            "classification_accuracy": class_metrics["accuracy"],
-            "report_char_rouge_l": report_metrics["char_rouge_l_mean"],
-        },
-    )
+    sync_directory_to_drive(local_eval, drive_run / evaluation_dir_name)
+    if args.split == "test":
+        finalize_run(
+            local_run_dir=local_run,
+            drive_run_dir=drive_run,
+            status="completed",
+            metadata={
+                "fold": args.fold,
+                "classification_macro_f1": class_metrics["macro_f1"],
+                "classification_accuracy": class_metrics["accuracy"],
+                "report_char_rouge_l": report_metrics["char_rouge_l_mean"],
+            },
+        )
     print(json.dumps({
         "classification": {
             "accuracy": class_metrics["accuracy"],
@@ -374,7 +386,7 @@ def main() -> None:
         },
         "report_generation": report_metrics,
         "evidence_summary": evidence_metrics,
-        "saved_to": str(drive_run / "evaluation"),
+        "saved_to": str(drive_run / evaluation_dir_name),
     }, ensure_ascii=False, indent=2))
 
     if not args.keep_drive_mounted:
