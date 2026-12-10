@@ -1,7 +1,11 @@
 {
   "model_id": "Qwen/Qwen3.5-9B",
   "model_stage": "post-trained-instruct",
-  "hardware": {"platform": "Google Colab", "gpu": "A100", "vram_gib": 40},
+  "hardware": {
+    "platform": "Google Colab",
+    "gpu": "A100",
+    "vram_gib": 40
+  },
   "paths": {
     "drive_data_root": "/content/drive/MyDrive/data",
     "drive_model_dir": "/content/drive/MyDrive/data/Qwen3.5-9B",
@@ -12,22 +16,50 @@
   },
   "precision": "bfloat16",
   "quantization": null,
-  "lora": {"r": 16, "lora_alpha": 32, "lora_dropout": 0.1, "bias": "none", "target_scope": "all nn.Linear modules under language_model only"},
+  "lora": {
+    "r": 16,
+    "lora_alpha": 32,
+    "lora_dropout": 0.1,
+    "bias": "none",
+    "target_scope": "all nn.Linear modules under language_model only"
+  },
   "classification": {
     "num_classes": 5,
-    "label_to_id": {"ACC": 0, "BCA": 1, "MEC": 2, "PA": 3, "Warthin": 4},
-    "source_case_counts": {"ACC": 17, "BCA": 34, "MEC": 18, "PA": 259, "Warthin": 64},
-    "source_patient_counts": {"ACC": 17, "BCA": 33, "MEC": 16, "PA": 254, "Warthin": 63}
+    "label_to_id": {
+      "ACC": 0,
+      "BCA": 1,
+      "MEC": 2,
+      "PA": 3,
+      "Warthin": 4
+    },
+    "source_case_counts": {
+      "ACC": 17,
+      "BCA": 34,
+      "MEC": 18,
+      "PA": 259,
+      "Warthin": 64
+    },
+    "source_patient_counts": {
+      "ACC": 17,
+      "BCA": 33,
+      "MEC": 16,
+      "PA": 254,
+      "Warthin": 63
+    }
   },
   "data": {
     "case_count": 392,
     "unique_patient_count": 383,
-    "gland_case_counts": {"PG": 315, "SMG": 77},
-    "report_manual_check_count": 72,
-    "report_training_count": 320,
-    "patient_group_key": "匿名患者编号"
+    "gland_case_counts": {
+      "PG": 315,
+      "SMG": 77
+    },
+    "patient_group_key": "匿名患者编号",
+    "joint_generation_case_count": 392
   },
-  "vision_encoder": {"trainable": false},
+  "vision_encoder": {
+    "trainable": false
+  },
   "mask": {
     "manifest_records_mask_path": true,
     "consumed_by_this_baseline": false,
@@ -53,5 +85,5 @@
     "write_run_status_marker": true,
     "flush_and_unmount_drive_after_all_outputs": true
   },
-  "status": "training_and_evaluation_scripts_added; runtime validation on Colab A100 still required"
+  "status": "all_392_cases_used_for_classification_and_joint_generation; v2_run_ids_prevent_resuming_old_filtered_checkpoints; runtime_validation_on_colab_a100_still_required"
 }
