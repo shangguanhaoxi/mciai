@@ -8,9 +8,18 @@ import json
 from pathlib import Path
 from typing import Any
 
-import torch
-from PIL import Image
-from torch.utils.data import Dataset
+try:
+    import torch
+    from torch.utils.data import Dataset
+except ImportError:  # 允许在轻量 CI 环境中测试纯数据函数
+    torch = None
+    class Dataset:  # type: ignore[no-redef]
+        pass
+
+try:
+    from PIL import Image
+except ImportError:  # 训练环境通过 requirements-colab.txt 安装 Pillow
+    Image = None
 
 
 LABELS = [
@@ -154,6 +163,8 @@ class MultimodalSFTDataset(Dataset):
         example = self.examples[index]
         record = example["record"]
         task = example["task"]
+        if torch is None or Image is None:
+            raise RuntimeError("图像 SFT 需要安装 torch 和 Pillow。")
         image_path = Path(str(record["image_path"]))
         if not image_path.is_file():
             raise FileNotFoundError(f"图像不存在：{image_path}")
@@ -216,6 +227,8 @@ class MultimodalCollator:
     """对文本序列 padding；将每张图像的视觉 patch/grid 信息拼接。"""
 
     def __init__(self, processor: Any) -> None:
+        if torch is None:
+            raise RuntimeError("多模态批处理需要安装 torch。")
         self.pad_token_id = processor.tokenizer.pad_token_id
         if self.pad_token_id is None:
             self.pad_token_id = processor.tokenizer.eos_token_id
