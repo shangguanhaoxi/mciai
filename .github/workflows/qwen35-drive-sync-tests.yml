@@ -1,0 +1,24 @@
+name: Qwen3.5 Drive Sync Tests
+
+on:
+  push:
+    paths:
+      - "experiments/qwen35_baseline/**"
+      - ".github/workflows/qwen35-drive-sync-tests.yml"
+  pull_request:
+    paths:
+      - "experiments/qwen35_baseline/**"
+      - ".github/workflows/qwen35-drive-sync-tests.yml"
+
+jobs:
+  unit-tests:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Run Drive sync unit tests
+        run: python -m unittest discover -s experiments/qwen35_baseline -p "test_*.py" -v
