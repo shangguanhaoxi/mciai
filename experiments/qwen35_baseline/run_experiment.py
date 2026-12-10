@@ -1,11 +1,12 @@
 #!/usr/bin/env python
 # -*- coding: utf-8 -*-
-"""Colab 一键入口：挂载 Drive、构建 Manifest、预检、训练、测试、汇总并刷新 Drive。"""
+"""Colab 一键入口：使用 Notebook 预先挂载的 Drive，构建 Manifest、预检、训练、测试和汇总。"""
 
 from __future__ import annotations
 
 import argparse
 import json
+import os
 import shutil
 import subprocess
 import sys
@@ -13,7 +14,6 @@ from pathlib import Path
 
 import pandas as pd
 import torch
-from google.colab import drive
 from sklearn.metrics import accuracy_score, balanced_accuracy_score, classification_report, confusion_matrix, f1_score
 
 from data_pipeline import LABELS
@@ -197,7 +197,8 @@ def main() -> None:
     if not args.all_folds and not 0 <= args.fold <= 4:
         raise ValueError("--fold 必须在 0-4。")
 
-    drive.mount("/content/drive", force_remount=False)
+    # drive.mount() 只能在 Colab Notebook 的 IPython Kernel 中交互执行。
+    # 本文件由 !python 启动为子进程，因此只检查 Notebook 是否已提前挂载 Drive。
     require_drive_mount(EXPERIMENT_ROOT)
     completed_normally = False
     try:
@@ -265,14 +266,10 @@ def main() -> None:
             aggregate_cv(args.seed, expected_case_count, args.run_tag, args.finetune_mode)
         completed_normally = True
     finally:
-        if not args.leave_drive_mounted:
-            try:
-                flush_and_unmount_drive()
-                print("[Drive] 已刷新并卸载 Google Drive。")
-            except Exception as exc:
-                print(f"[警告] Drive 卸载时发生异常：{exc}")
-                if completed_normally:
-                    raise
+        # 子进程没有 Colab IPython Kernel，不能调用 drive.flush_and_unmount()。
+        # 保持 Drive 挂载；用户在 Notebook 中确认命令结束后再手动刷新/卸载。
+        os.sync()
+        print("[Drive] 已请求刷新本地文件系统；Drive 保持挂载。训练结束后请在 Notebook 中手动 flush_and_unmount。")
 
 
 if __name__ == "__main__":
