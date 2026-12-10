@@ -50,14 +50,17 @@ def write_json(path: Path, payload: dict[str, Any]) -> None:
 
 
 def require_drive_mount(drive_root: Path) -> Path:
+    """确认 Drive 已挂载，并确保目标位于 MyDrive 内；不存在的目标目录会被创建。"""
     drive_root = Path(drive_root).expanduser()
-    if not drive_root.exists():
+    my_drive = Path("/content/drive/MyDrive")
+    if not my_drive.is_dir():
         raise RuntimeError(
-            f"Google Drive 路径不存在：{drive_root}。"
-            "请先在 Colab 执行 drive.mount('/content/drive')。"
+            "没有检测到已挂载的 Google Drive。请先在 Colab 执行 "
+            "from google.colab import drive; drive.mount('/content/drive')。"
         )
-    if not str(drive_root).resolve().is_relative_to(Path("/content/drive").resolve()):
-        raise RuntimeError("目标路径不在 /content/drive 挂载目录内。")
+    resolved = drive_root.resolve()
+    if not resolved.is_relative_to(my_drive.resolve()):
+        raise RuntimeError(f"目标目录必须位于 Google Drive MyDrive 内：{resolved}")
     drive_root.mkdir(parents=True, exist_ok=True)
     return drive_root.resolve()
 
@@ -116,9 +119,16 @@ def sync_directory_to_drive(source_dir: Path, drive_dir: Path) -> Path:
 
     drive_dir.parent.mkdir(parents=True, exist_ok=True)
     staging = drive_dir.with_name(drive_dir.name + f".uploading-{os.getpid()}")
-    backup = drive_dir.with_name(drive_dir.name + f".previous-{os.getpid()}")
-    shutil.rmtree(staging, ignore_errors=True)
-    shutil.rmtree(backup, ignore_errors=True)
+    backup = drive_dir.with_name(drive_dir.name + ".previous")
+
+    # 如果上一次进程在替换目录时中断，优先恢复旧的完整目录，不能直接删除备份。
+    if backup.exists():
+        if not drive_dir.exists():
+            backup.rename(drive_dir)
+        else:
+            shutil.rmtree(backup, ignore_errors=True)
+    for stale in drive_dir.parent.glob(drive_dir.name + ".uploading-*"):
+        shutil.rmtree(stale, ignore_errors=True)
     shutil.copytree(source_dir, staging, ignore=shutil.ignore_patterns(SYNC_MARKER, "*.tmp-*"))
 
     _verify_tree(source_dir, staging)
@@ -154,12 +164,15 @@ def sync_directory_to_drive(source_dir: Path, drive_dir: Path) -> Path:
 
 
 def is_complete_sync(path: Path) -> bool:
-    marker = Path(path) / SYNC_MARKER
+    """检查同步标记，并重新核对标记记录的每个文件路径和大小。"""
+    path = Path(path)
+    marker = path / SYNC_MARKER
     if not marker.is_file():
         return False
     try:
         payload = json.loads(marker.read_text(encoding="utf-8"))
-        return isinstance(payload.get("files"), list)
+        expected = payload.get("files")
+        return isinstance(expected, list) and expected == _file_manifest(path)
     except (OSError, json.JSONDecodeError):
         return False
 
@@ -190,6 +203,13 @@ def restore_latest_checkpoint(drive_run_dir: Path, local_output_dir: Path) -> Pa
     checkpoint = next((p for p in candidates if p.is_dir() and is_complete_sync(p)), None)
     if checkpoint is None:
         return None
+
+    # 从 Drive 恢复训练日志，避免重连后新的日志文件覆盖之前的历史记录。
+    remote_metrics = drive_run_dir / "logs" / "trainer_metrics.jsonl"
+    if remote_metrics.is_file():
+        local_metrics = local_output_dir / "logs" / "trainer_metrics.jsonl"
+        local_metrics.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(remote_metrics, local_metrics)
 
     local_output_dir.mkdir(parents=True, exist_ok=True)
     local_checkpoint = local_output_dir / checkpoint.name
@@ -237,7 +257,7 @@ class DriveSyncCallback(TrainerCallback):
         keep_last_n: int = 2,
         strict: bool = True,
     ) -> None:
-        self.drive_run_dir = Path(drive_run_dir)
+        self.drive_run_dir = require_drive_mount(Path(drive_run_dir))
         self.local_run_dir = Path(local_run_dir)
         self.keep_last_n = max(1, int(keep_last_n))
         self.strict = strict
@@ -329,7 +349,7 @@ def save_final_artifacts(
 ) -> Path:
     """保存最终 LoRA Adapter、Processor、Trainer 状态和训练指标。"""
     local_run_dir = Path(local_run_dir)
-    drive_run_dir = Path(drive_run_dir)
+    drive_run_dir = require_drive_mount(Path(drive_run_dir))
     final_dir = local_run_dir / "final_adapter"
     final_dir.mkdir(parents=True, exist_ok=True)
     trainer.save_model(str(final_dir))
@@ -354,9 +374,10 @@ def save_final_artifacts(
 
 def sync_evaluation_results(local_evaluation_dir: Path, drive_run_dir: Path) -> Path:
     """将测试输出目录整体同步到 Drive。"""
+    drive_run_dir = require_drive_mount(Path(drive_run_dir))
     return sync_directory_to_drive(
         Path(local_evaluation_dir),
-        Path(drive_run_dir) / "evaluation",
+        drive_run_dir / "evaluation",
     )
 
 
@@ -368,8 +389,7 @@ def finalize_run(
 ) -> Path:
     """同步最终非 Checkpoint 产物，并写入运行状态标记。"""
     local_run_dir = Path(local_run_dir)
-    drive_run_dir = Path(drive_run_dir)
-    drive_run_dir.mkdir(parents=True, exist_ok=True)
+    drive_run_dir = require_drive_mount(Path(drive_run_dir))
     for item in sorted(local_run_dir.iterdir()):
         if item.name == "checkpoints":
             continue  # Checkpoint 已由 DriveSyncCallback 在每次 on_save 时同步
@@ -389,6 +409,22 @@ def finalize_run(
         },
     )
     return drive_run_dir
+
+
+def complete_and_flush_run(
+    local_run_dir: Path,
+    drive_run_dir: Path,
+    metadata: dict[str, Any] | None = None,
+) -> Path:
+    """标记训练和测试全部完成，刷新并卸载 Drive。"""
+    result = finalize_run(
+        local_run_dir=local_run_dir,
+        drive_run_dir=drive_run_dir,
+        status="completed",
+        metadata=metadata,
+    )
+    flush_and_unmount_drive()
+    return result
 
 
 def flush_and_unmount_drive() -> None:
