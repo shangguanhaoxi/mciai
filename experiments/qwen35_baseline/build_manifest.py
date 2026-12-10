@@ -242,7 +242,6 @@ def main() -> None:
         slots = report.get("slots") or {}
         if not isinstance(slots, dict):
             raise ValueError(f"病例 slots 格式错误：{case_id}")
-        manual_check = bool(report.get("needs_manual_check", False))
         gland_code = str(row.gland_code)
         rows.append({
             "case_id": case_id,
@@ -257,9 +256,6 @@ def main() -> None:
             "report_text": report_text,
             "slots_json": json.dumps(slots, ensure_ascii=False),
             "flags_json": json.dumps(report.get("flags") or {}, ensure_ascii=False),
-            "needs_manual_check": manual_check,
-            "check_reason": str(report.get("check_reason", "") or ""),
-            "report_eligible": not manual_check,
             "image_path": str(image_path.resolve()),
             "image_relative_path": image_path.relative_to(args.image_root).as_posix(),
             "image_file_name": image_path.name,
@@ -284,16 +280,6 @@ def main() -> None:
         raise RuntimeError(f"Manifest 记录数异常：{len(frame)} != {len(pathology)}")
 
     split_payload = build_splits(frame, seed=args.seed, n_splits=args.n_splits)
-    for fold, split in split_payload["folds"].items():
-        split_payload["folds"][fold]["report_train_case_count"] = int(
-            frame[frame["case_id"].isin(split["train_case_ids"])]["report_eligible"].sum()
-        )
-        split_payload["folds"][fold]["report_validation_case_count"] = int(
-            frame[frame["case_id"].isin(split["validation_case_ids"])]["report_eligible"].sum()
-        )
-        split_payload["folds"][fold]["report_test_case_count"] = int(
-            frame[frame["case_id"].isin(split["test_case_ids"])]["report_eligible"].sum()
-        )
 
     class_entries = []
     for item in LABELS:
@@ -341,8 +327,7 @@ def main() -> None:
             str(k): int(v) for k, v in frame.drop_duplicates("patient_id")["subtype"].value_counts().items()
         },
         "gland_case_counts": {str(k): int(v) for k, v in frame["gland_code"].value_counts().items()},
-        "report_eligible_count": int(frame["report_eligible"].sum()),
-        "report_manual_check_count": int((~frame["report_eligible"]).sum()),
+        "joint_generation_case_count": int(len(frame)),
         "missing_mask_count": len(missing_masks),
         "missing_volume_count": len(missing_volumes),
         "image_count_verified": int(len(frame)),
