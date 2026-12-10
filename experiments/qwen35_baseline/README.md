@@ -182,7 +182,7 @@ data/experiments/qwen35_baseline/
 │   ├── label_mapping.json
 │   ├── splits.json
 │   └── audit_summary.json
-├── qwen35_lora_seed42_fold0/
+├── qwen35_lora_v2_seed42_fold0/
 │   ├── checkpoints/
 │   ├── latest_checkpoint.json
 │   ├── final_adapter/
