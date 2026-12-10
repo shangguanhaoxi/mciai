@@ -133,6 +133,7 @@ def aggregate_cv(
     matrix = confusion_matrix(y_true, y_pred, labels=codes)
     summary = {
         "seed": seed,
+        "finetune_mode": finetune_mode,
         "fold_count": 5,
         "case_count": len(combined),
         "unique_patient_count": int(combined["patient_id"].nunique()),
