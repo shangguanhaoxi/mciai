@@ -105,6 +105,16 @@ def read_nrrd_binary_mask(mask_path: str | Path, expected_size: tuple[int, int])
 
     if dimension != len(sizes) or dimension not in (2, 3):
         raise ValueError(f"Mask NRRD 必须为 2D 或单切片 3D，dimension={dimension}, sizes={sizes}")
+    expected_width, expected_height = int(expected_size[0]), int(expected_size[1])
+    if dimension == 3 and not (sizes == (expected_width, expected_height, 1)):
+        raise ValueError(
+            "当前数据要求 NRRD 为 [x,y,1] 单切片布局；"
+            f"实际 sizes={sizes}, expected={(expected_width, expected_height, 1)}"
+        )
+    if dimension == 2 and sizes != (expected_width, expected_height):
+        raise ValueError(
+            f"NRRD sizes 与 CDFI 不一致：sizes={sizes}, expected={(expected_width, expected_height)}"
+        )
 
     encoding = fields.get("encoding", "raw").strip().lower()
     if encoding in {"gzip", "gz"}:
