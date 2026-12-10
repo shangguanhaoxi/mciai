@@ -236,7 +236,7 @@ def main() -> None:
     model.config.use_cache = True
     model.eval()
 
-    # 任务一：全部测试病例进行分类，报告质量标记不影响病理标签评估。
+    # 任务一：对所选 split 的全部病例进行分类，报告质量标记不影响病理标签评估。
     classification_predictions: list[dict[str, Any]] = []
     for index, record in enumerate(eval_records, start=1):
         raw = generate_one(model, processor, record, "classify", args.max_new_tokens_classify)
@@ -254,7 +254,7 @@ def main() -> None:
 
     class_metrics = classification_metrics(eval_records, classification_predictions)
 
-    # 任务二：在全部测试病例上评估联合报告和影像证据摘要，不使用历史质检标记筛选。
+    # 任务二：在所选 split 上评估联合报告和影像证据摘要，不使用历史质检标记筛选。
     report_records = list(eval_records)
     if args.limit > 0:
         report_records = report_records[: args.limit]
