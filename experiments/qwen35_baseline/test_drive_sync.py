@@ -7,10 +7,10 @@ from pathlib import Path
 
 try:
     from .drive_sync import (
-    SYNC_MARKER,
-    is_complete_sync,
-    restore_latest_checkpoint,
-    sync_directory_to_drive,
+        SYNC_MARKER,
+        is_complete_sync,
+        restore_latest_checkpoint,
+        sync_directory_to_drive,
         sync_file_to_drive,
     )
 except ImportError:
