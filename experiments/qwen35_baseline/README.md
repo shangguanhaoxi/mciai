@@ -76,7 +76,7 @@ build_manifest.py 使用 StratifiedGroupKFold(n_splits=5)：
 | model_utils.py | 统一模型加载、bitsandbytes NF4 量化、QLoRA k-bit 准备和 LoRA 目标层识别 |
 | finetune_config.py | 微调模式校验、模式元数据和隔离的运行目录命名 |
 | evaluate.py | 分类、报告生成、影像证据摘要评估；保存预测和指标并同步 Drive |
-| run_experiment.py | Colab 一键入口：挂载 Drive、生成 Manifest、复制模型、预检、训练、测试、五折汇总、刷新并卸载 Drive |
+| run_experiment.py | Colab 一键入口：检查 Notebook 已挂载的 Drive、生成 Manifest、复制模型、预检、训练、测试和五折汇总 |
 | drive_sync.py | Checkpoint、Adapter、Processor、日志和评估结果持久化 |
 | preflight.py | 模型快照、GPU、LoRA 注入和图文反向传播冒烟测试 |
 | test_data_pipeline.py | 五分类、证据字段和患者级分组划分单元测试 |
@@ -90,15 +90,24 @@ build_manifest.py 使用 StratifiedGroupKFold(n_splits=5)：
 
 在 Colab 优先选择 A100 40GB；若持续无法分配，可选择 L4 24GB。两种 GPU 必须使用各自对应的微调模式，不能混用同一组 Checkpoint。
 
-新建 Notebook 单元格执行：
+先在一个 Python 单元格中挂载 Google Drive（必须在 Notebook 主进程中执行）：
+
+~~~python
+from google.colab import drive
+drive.mount('/content/drive')
+~~~
+
+确认可以访问 /content/drive/MyDrive/data 后，再在另一个单元格执行：
 
 ~~~bash
 !git clone https://github.com/shangguanhaoxi/mciai.git
-%cd mciai
+%cd /content/mciai
 !pip install -r experiments/qwen35_baseline/requirements-colab.txt
 ~~~
 
-run_experiment.py 会自动挂载 Google Drive。首次运行会将 Drive 中约 19.3 GB 的 Qwen3.5-9B 模型复制到 /content/models/Qwen3.5-9B；后续同一 Runtime 会复用本地副本。
+如果仓库已经克隆，使用 git pull origin main 更新代码，不要重复克隆。
+
+**注意：** run_experiment.py 作为独立 Python 子进程运行，不能调用交互式 drive.mount() 或 drive.flush_and_unmount()。它只检查已挂载的 Drive，并在训练结束时保持挂载。首次运行会将 Drive 中约 19.3 GB 的 Qwen3.5-9B 模型复制到 /content/models/Qwen3.5-9B；后续同一 Runtime 会复用本地副本。
 
 ### 6.2 先运行一个 Fold
 
@@ -110,7 +119,7 @@ run_experiment.py 会自动挂载 Google Drive。首次运行会将 Drive 中约
 
 一键流程会自动：
 
-1. 挂载 Drive 并检查数据路径。
+1. 检查 Notebook 已挂载的 Drive 和数据路径（挂载动作由你在 Notebook 主进程中提前执行）。
 2. 运行 build_manifest.py（Manifest 不存在时自动生成）。
 3. 扫描全部 392 个病例目录，要求每例恰好有一个可读取的 CDFI_*.png。
 4. 检查 .seg.nrrd、.nrrd 是否存在并记录缺失情况。
@@ -119,9 +128,16 @@ run_experiment.py 会自动挂载 Google Drive。首次运行会将 Drive 中约
 7. 训练 Fold 0。
 8. 评估 Fold 0。
 9. 同步 Adapter、Checkpoint、训练日志和测试结果。
-10. 刷新并卸载 Drive。
+10. 请求刷新文件系统；Drive 保持挂载。
 
-等待命令正常结束后，再在 Colab 界面断开 Runtime。
+等待命令正常结束后，在新的 Notebook Python 单元格执行：
+
+~~~python
+from google.colab import drive
+drive.flush_and_unmount()
+~~~
+
+确认卸载完成后，再在 Colab 界面断开 Runtime。
 
 如果数据源发生更新，需要重新扫描图像并重建 Manifest，可加 --rebuild-manifest。默认复用已验证的 Manifest，避免每次启动都重复扫描。
 
