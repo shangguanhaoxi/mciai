@@ -111,14 +111,19 @@ def build_splits(frame: pd.DataFrame, seed: int, n_splits: int = 5) -> dict[str,
 def main() -> None:
     parser = argparse.ArgumentParser(description="构建去标识化病例索引和患者级五折划分。")
     parser.add_argument("--data-root", type=Path, default=DEFAULT_DATA_ROOT)
-    parser.add_argument("--image-root", type=Path, default=DEFAULT_IMAGE_ROOT)
-    parser.add_argument("--pathology-xlsx", type=Path, default=DEFAULT_PATHOLOGY)
-    parser.add_argument("--outpatient-json", type=Path, default=DEFAULT_OUTPATIENT)
-    parser.add_argument("--report-json", type=Path, default=DEFAULT_REPORT)
-    parser.add_argument("--output-dir", type=Path, default=DEFAULT_OUTPUT)
+    parser.add_argument("--image-root", type=Path, default=None)
+    parser.add_argument("--pathology-xlsx", type=Path, default=None)
+    parser.add_argument("--outpatient-json", type=Path, default=None)
+    parser.add_argument("--report-json", type=Path, default=None)
+    parser.add_argument("--output-dir", type=Path, default=None)
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--n-splits", type=int, default=5)
     args = parser.parse_args()
+    args.image_root = args.image_root or (args.data_root / "重新标注_按编号整理")
+    args.pathology_xlsx = args.pathology_xlsx or (args.data_root / "病理资料.xlsx")
+    args.outpatient_json = args.outpatient_json or (args.data_root / "门诊信息-gemini/outpatient_gemini_392.json")
+    args.report_json = args.report_json or (args.data_root / "超声报告文字版本-Gemini/ultrasound_cot_clean_392_v3.json")
+    args.output_dir = args.output_dir or (args.data_root / "experiments/qwen35_baseline/data_manifest")
 
     for path in (args.image_root, args.pathology_xlsx, args.outpatient_json, args.report_json):
         if not path.exists():
