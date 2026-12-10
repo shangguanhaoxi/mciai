@@ -133,7 +133,7 @@ run_experiment.py 会自动挂载 Google Drive。首次运行会将 Drive 中约
 !python experiments/qwen35_baseline/run_experiment.py --all-folds --finetune-mode bf16_lora
 ~~~
 
-五折按顺序执行，不并行占用 A100。全部完成后会在 Drive 生成 pooled 五折分类预测、混淆矩阵和汇总指标。
+五折按顺序执行，不并行占用 GPU。全部完成后会在 Drive 生成 pooled 五折分类预测、混淆矩阵和汇总指标。
 
 ### 6.4 小规模冒烟测试
 
@@ -148,6 +148,8 @@ run_experiment.py 会自动挂载 Google Drive。首次运行会将 Drive 中约
   --run-tag smoke \
   --finetune-mode bf16_lora
 ~~~
+
+如果使用 L4，则将最后一行改为 --finetune-mode 4bit_qlora。Smoke Test 必须使用与计划正式训练相同的模式和 GPU。
 
 这只用于检查程序能否运行，不能作为正式实验结果，也不会生成完整五折汇总。冒烟测试使用独立的 smoke Run ID，不会与正式 v2 Checkpoint 混用。
 
