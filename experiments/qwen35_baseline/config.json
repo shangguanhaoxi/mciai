@@ -3,8 +3,14 @@
   "model_stage": "post-trained-instruct",
   "hardware": {
     "platform": "Google Colab",
-    "gpu": "A100",
-    "vram_gib": 40
+    "gpu_recommendations": {
+      "bf16_lora": "A100 40GB",
+      "4bit_qlora": "L4 24GB"
+    },
+    "vram_gib": {
+      "A100": 40,
+      "L4": 24
+    }
   },
   "paths": {
     "drive_data_root": "/content/drive/MyDrive/data",
