@@ -228,11 +228,16 @@ class MaskAuxiliaryTrainer(ClassBalancedTrainer):
 
     def log(self, logs, *args, **kwargs):
         logs = dict(logs)
-        if self._mask_loss_window:
-            logs["mask_loss"] = sum(self._mask_loss_window) / len(self._mask_loss_window)
+        if self.model.training:
+            if self._mask_loss_window:
+                logs["mask_loss"] = sum(self._mask_loss_window) / len(self._mask_loss_window)
+                self._mask_loss_window.clear()
+            if self._lm_loss_window:
+                logs["lm_loss"] = sum(self._lm_loss_window) / len(self._lm_loss_window)
+                self._lm_loss_window.clear()
+        else:
+            # Never attach stale training-batch losses to validation metrics.
             self._mask_loss_window.clear()
-        if self._lm_loss_window:
-            logs["lm_loss"] = sum(self._lm_loss_window) / len(self._lm_loss_window)
             self._lm_loss_window.clear()
         return super().log(logs, *args, **kwargs)
 
