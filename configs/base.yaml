@@ -1,0 +1,34 @@
+# Paths are local runtime paths. Keep patient-level data outside this repository.
+data:
+  drive_root: null
+  manifest_path: null
+  image_root: null
+  mask_root: null
+  outpatient_table: null
+  ultrasound_report_table: null
+  pathology_table: null
+
+task:
+  subtype_labels:
+    - ACC
+    - BCA
+    - MEC
+    - pleomorphic_adenoma
+    - other_malignant
+    - other_benign
+  inputs:
+    - outpatient_first_visit_text
+    - ultrasound_image
+    - tumor_segmentation_mask
+  outputs:
+    - ultrasound_report
+    - tumor_subtype
+    - evidence_rationale
+
+model:
+  family: Qwen3-VL
+  checkpoint: null # Set after confirming the checkpoint and GPU environment.
+
+reproducibility:
+  seed: 42
+  split_unit: patient
