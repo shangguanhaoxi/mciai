@@ -79,6 +79,7 @@ build_manifest.py 使用 StratifiedGroupKFold(n_splits=5)：
 | run_experiment.py | Colab 一键入口：检查 Notebook 已挂载的 Drive、生成 Manifest、复制模型、预检、训练、测试和五折汇总 |
 | drive_sync.py | Checkpoint、Adapter、Processor、日志和评估结果持久化 |
 | preflight.py | 模型快照、GPU、LoRA 注入和图文反向传播冒烟测试 |
+| mask_auxiliary.py / train_mask.py / preflight_mask.py / run_mask_experiment.py | 独立的训练期 Mask 辅助监督分支；详见 MASK_AUXILIARY.md |
 | test_data_pipeline.py | 五分类、证据字段和患者级分组划分单元测试 |
 | test_drive_sync.py | Drive 同步及恢复单元测试 |
 
@@ -205,16 +206,16 @@ L4 命令：
 - LoRA target：language_model 下的 Linear（QLoRA 同时识别 bitsandbytes Linear4bit），排除视觉模块和 lm_head。
 - Per-device batch size：1。
 - Gradient accumulation：8。
-- Epoch：3。
+- 最大 Epoch：10；每个 Epoch 结束进行验证，连续 3 次验证无改善则 Early Stopping。
 - Learning rate：1e-4。
 - Optimizer：AdamW。
-- Scheduler：Cosine，warmup ratio=0.05。
+- Scheduler：Cosine，warmup ratio=0.05（使用 warmup_ratio 参数）。
 - Gradient checkpointing：开启。
-- Checkpoint：每 25 个 optimizer steps 保存并同步。
+- Checkpoint：每个 Epoch 保存并同步；本地/Drive 保留最近 2 个及 best checkpoint。
 - 本地保留最近 2 个 Checkpoint；Drive 保留最近 2 个及 best checkpoint。
 - 保存 Optimizer、Scheduler 和 RNG 状态，支持断点续训。
 
-以上是首轮可运行配置，不代表已经在 Colab A100 上完成实测。显存、吞吐和训练 loss 需要首轮 Runtime 运行后确认。
+以上是首轮可运行配置，不代表已经在 Colab A100 上完成实测。显存、吞吐和训练 loss 需要首轮 Runtime 运行后确认。10 Epoch 是上限，实际训练由验证集 SFT loss 的 Early Stopping 决定。
 
 ## 8. 断点恢复与结果保存
 
@@ -303,3 +304,7 @@ evaluate.py 默认在评估结束后刷新并卸载 Drive。不要在训练/测�
 5. 多图像、多帧或多 ROI 的病例级聚合。
 
 本工程是第一阶段可运行的 Qwen3.5 多模态 SFT baseline，不应将其描述为已经实现完整 MCIAI 方法。
+
+## 12. Mask 辅助监督实验
+
+原始 Qwen Baseline 不使用 Mask。若要运行训练期 Mask 辅助监督版本，请查看 [MASK_AUXILIARY.md](MASK_AUXILIARY.md)，并使用独立入口 `run_mask_experiment.py`。该版本在视觉编码器 Linear 层增加 LoRA，通过 Patch 级特征预测 .seg.nrrd；验证、测试和推理均不需要 Mask。
