@@ -225,7 +225,7 @@ def main() -> None:
                 "--sample-mask", str(manifest.iloc[0]["mask_path"]),
                 "--mask-loss-weight", str(args.mask_loss_weight),
                 "--finetune-mode", args.finetune_mode,
-                "--report", str(EXPERIMENT_ROOT / "preflight_report.json"),
+                "--report", str(EXPERIMENT_ROOT / "preflight_mask_report.json"),
             ])
 
         folds = list(range(5)) if args.all_folds else [args.fold]
