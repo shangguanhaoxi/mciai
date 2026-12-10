@@ -217,6 +217,32 @@ def patch_tokens_to_feature_maps(
     return torch.stack(maps, dim=0)
 
 
+def find_vision_linear_targets(model: nn.Module, finetune_mode: str) -> list[str]:
+    """Return exact module paths for LoRA injection into Qwen's visual encoder."""
+    linear_types: tuple[type, ...] = (nn.Linear,)
+    if finetune_mode == "4bit_qlora":
+        try:
+            from bitsandbytes.nn import Linear4bit
+        except ImportError as exc:
+            raise RuntimeError("4bit_qlora 需要 bitsandbytes.nn.Linear4bit。") from exc
+        linear_types = linear_types + (Linear4bit,)
+
+    targets = []
+    for name, module in model.named_modules():
+        lowered = name.lower()
+        if (
+            name
+            and "visual" in lowered
+            and isinstance(module, linear_types)
+            and not lowered.endswith("lm_head")
+        ):
+            targets.append(name)
+    targets = sorted(set(targets))
+    if not targets:
+        raise RuntimeError("没有找到 Qwen Vision Encoder 内可注入 LoRA 的 Linear 模块。")
+    return targets
+
+
 class MaskDecoder(nn.Module):
     """Lightweight spatial decoder operating on unmerged Qwen vision patch features."""
 
