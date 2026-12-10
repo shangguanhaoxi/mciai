@@ -251,6 +251,7 @@ def main() -> None:
                 "--drive-experiment-root", str(EXPERIMENT_ROOT),
                 "--local-run-root", str(LOCAL_RUN_ROOT),
                 "--run-id", run_id,
+                "--finetune-mode", args.finetune_mode,
                 "--fold", str(fold),
                 "--seed", str(args.seed),
                 "--limit", str(args.eval_limit),
