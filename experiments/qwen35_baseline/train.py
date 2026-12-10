@@ -74,26 +74,21 @@ def parse_args() -> argparse.Namespace:
     return parser.parse_args()
 
 
-def parse_bool(value: Any) -> bool:
-    if isinstance(value, bool):
-        return value
-    if value is None or (isinstance(value, float) and np.isnan(value)):
-        return False
-    return str(value).strip().lower() in {"1", "true", "yes", "y"}
-
-
 def load_manifest_records(path: Path) -> list[dict[str, Any]]:
     frame = pd.read_csv(path, dtype={"case_id": str, "patient_id": str})
     required = {
         "case_id", "patient_id", "gland_code", "subtype", "label_id",
-        "outpatient_text", "report_text", "slots_json", "report_eligible", "image_path",
+        "outpatient_text", "report_text", "slots_json", "image_path",
     }
     missing = required - set(frame.columns)
     if missing:
         raise ValueError(f"Manifest 缺少字段：{sorted(missing)}")
     records = frame.to_dict("records")
     for record in records:
-        record["report_eligible"] = parse_bool(record["report_eligible"])
+        # 兼容旧 Manifest：历史过滤字段不再参与训练决策。
+        record.pop("report_eligible", None)
+        record.pop("needs_manual_check", None)
+        record.pop("check_reason", None)
         record["slots"] = json.loads(record.pop("slots_json"))
         record["subtype"] = str(record["subtype"]).strip()
         record["label_id"] = int(record["label_id"])
@@ -199,7 +194,7 @@ def main() -> None:
     if not args.manifest.is_file() or not args.splits.is_file():
         raise FileNotFoundError("Manifest 或 splits.json 不存在，请先运行 build_manifest.py。")
 
-    run_id = args.run_id or f"qwen35_lora_seed{args.seed}_fold{args.fold}"
+    run_id = args.run_id or f"qwen35_lora_v2_seed{args.seed}_fold{args.fold}"
     local_run = args.local_run_root / run_id
     drive_run = args.drive_experiment_root / run_id
     local_run.mkdir(parents=True, exist_ok=True)
@@ -218,7 +213,7 @@ def main() -> None:
         f"val_cases={len(val_records)} test_cases={len(test_records)}"
     )
     print(f"[数据] 训练集分类标签：{dict(Counter(r['subtype'] for r in train_records))}")
-    print(f"[数据] 报告训练样本：{sum(bool(r['report_eligible']) for r in train_records)}")
+    print(f"[数据] 联合生成训练病例：{len(train_records)}（全部训练病例）")
 
     print("[加载] 正在加载 AutoProcessor……")
     processor = AutoProcessor.from_pretrained(str(args.model_dir), local_files_only=True)
@@ -265,7 +260,7 @@ def main() -> None:
         raise RuntimeError("多任务数据集为空。")
     print(
         f"[数据] SFT examples train={len(train_dataset)} val={len(val_dataset)} "
-        f"(classify + clean joint-report samples)"
+        f"(classify + joint-report samples for every case)"
     )
 
     run_metadata = {
@@ -305,7 +300,7 @@ def main() -> None:
             "validation_patient_count": len({r["patient_id"] for r in val_records}),
             "test_patient_count": len({r["patient_id"] for r in test_records}),
             "train_subtype_counts": dict(Counter(r["subtype"] for r in train_records)),
-            "train_report_eligible_count": sum(bool(r["report_eligible"]) for r in train_records),
+            "train_joint_generation_case_count": len(train_records),
             "label_mapping": LABELS,
             "mask_used_by_this_baseline": False,
         },
