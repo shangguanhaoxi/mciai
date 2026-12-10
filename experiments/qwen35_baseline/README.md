@@ -1,6 +1,6 @@
 # Qwen3.5-9B 多模态 LoRA Baseline
 
-本目录提供一套可在 Google Colab A100 40GB 上运行的首版多模态 SFT 实验流程，包括病例 Manifest、五分类标签映射、患者级五折划分、LoRA 训练、分类/报告评估和 Google Drive 自动持久化。
+本目录提供一套可在 Google Colab A100 40GB 或 L4 24GB 上运行的多模态 SFT 实验流程。通过统一参数 --finetune-mode 切换 BF16 LoRA 和 4-bit QLoRA，共用 Manifest、患者级五折划分、数据管线、训练/评估逻辑及 Google Drive 自动持久化。
 
 ## 1. 数据核查结论
 
@@ -72,7 +72,9 @@ build_manifest.py 使用 StratifiedGroupKFold(n_splits=5)：
 |---|---|
 | build_manifest.py | 读取病理/初诊/超声 JSON，核对病例关联，扫描全部图像目录，生成 Manifest、标签映射、审计摘要和五折划分 |
 | data_pipeline.py | Qwen3.5 图文对话、分类/联合任务目标、Assistant-only Loss mask、多模态 Collator |
-| train.py | BF16、语言模型 LoRA、类别逆平方根频率采样、验证、自动 Checkpoint 同步和断点恢复 |
+| train.py | 根据 --finetune-mode 加载 BF16 或 NF4 4-bit 基座，注入语言模型 LoRA/QLoRA，完成训练、验证、自动 Checkpoint 同步和断点恢复 |
+| model_utils.py | 统一模型加载、bitsandbytes NF4 量化、QLoRA k-bit 准备和 LoRA 目标层识别 |
+| finetune_config.py | 微调模式校验、模式元数据和隔离的运行目录命名 |
 | evaluate.py | 分类、报告生成、影像证据摘要评估；保存预测和指标并同步 Drive |
 | run_experiment.py | Colab 一键入口：挂载 Drive、生成 Manifest、复制模型、预检、训练、测试、五折汇总、刷新并卸载 Drive |
 | drive_sync.py | Checkpoint、Adapter、Processor、日志和评估结果持久化 |
@@ -86,7 +88,9 @@ build_manifest.py 使用 StratifiedGroupKFold(n_splits=5)：
 
 ### 6.1 准备 Runtime
 
-在 Colab 选择 A100 40GB Runtime。新建 Notebook 单元格执行：
+在 Colab 优先选择 A100 40GB；若持续无法分配，可选择 L4 24GB。两种 GPU 必须使用各自对应的微调模式，不能混用同一组 Checkpoint。
+
+新建 Notebook 单元格执行：
 
 ~~~bash
 !git clone https://github.com/shangguanhaoxi/mciai.git
@@ -101,7 +105,7 @@ run_experiment.py 会自动挂载 Google Drive。首次运行会将 Drive 中约
 建议第一次先跑 Fold 0：
 
 ~~~bash
-!python experiments/qwen35_baseline/run_experiment.py --fold 0
+!python experiments/qwen35_baseline/run_experiment.py --fold 0 --finetune-mode bf16_lora
 ~~~
 
 一键流程会自动：
@@ -126,7 +130,7 @@ run_experiment.py 会自动挂载 Google Drive。首次运行会将 Drive 中约
 单折流程确认正常后：
 
 ~~~bash
-!python experiments/qwen35_baseline/run_experiment.py --all-folds
+!python experiments/qwen35_baseline/run_experiment.py --all-folds --finetune-mode bf16_lora
 ~~~
 
 五折按顺序执行，不并行占用 A100。全部完成后会在 Drive 生成 pooled 五折分类预测、混淆矩阵和汇总指标。
@@ -141,18 +145,46 @@ run_experiment.py 会自动挂载 Google Drive。首次运行会将 Drive 中约
   --max-train-examples 16 \
   --eval-limit 4 \
   --rebuild-manifest \
-  --run-tag smoke
+  --run-tag smoke \
+  --finetune-mode bf16_lora
 ~~~
 
 这只用于检查程序能否运行，不能作为正式实验结果，也不会生成完整五折汇总。冒烟测试使用独立的 smoke Run ID，不会与正式 v2 Checkpoint 混用。
 
-## 7. 默认训练配置
+## 7. 微调模式与训练配置
+
+统一通过 --finetune-mode 切换：
+
+| 参数值 | 基座权重 | 计算精度 | 量化配置 | 推荐硬件 | 运行目录隔离 |
+|---|---|---|---|---|---|
+| bf16_lora（默认） | BF16，不量化 | BF16 | 无 | A100 40GB | qwen35_bf16_lora_... |
+| 4bit_qlora | 4-bit NF4 | BF16 | double quant | L4 24GB | qwen35_4bit_qlora_... |
+
+A100 命令：
+
+~~~bash
+!python experiments/qwen35_baseline/run_experiment.py --all-folds --finetune-mode bf16_lora
+~~~
+
+L4 命令：
+
+~~~bash
+!python experiments/qwen35_baseline/run_experiment.py --all-folds --finetune-mode 4bit_qlora
+~~~
+
+两种模式共用全部数据与训练流程，但属于不同实验条件，必须分别运行五折并分别汇总。程序会将模式写入 Run ID，避免误恢复另一种模式的 Checkpoint。
+
+**QLoRA 精度边界：** bitsandbytes NF4 会量化模型中可转换的 Linear 权重；视觉编码器仍然冻结、不更新参数，但其可转换 Linear 权重也可能以 NF4 存储。因此 QLoRA 与非量化 BF16 LoRA 不是完全相同的基座精度条件，结果需要分别报告。当前代码只在语言模型 Linear 层注入 LoRA，不会给视觉编码器注入 Adapter。
+
+**运行前置验证：** 两种模式都必须先通过对应模式的 Preflight 图文前向/反向传播。不能仅凭 GPU 型号或模型成功加载就认定训练可行。
+
+### 7.1 共用训练超参数
 
 - Base model：Qwen/Qwen3.5-9B Post-trained/Instruct。
-- Precision：BF16，不量化。
+- Precision：BF16 计算。
 - Vision encoder：冻结。
 - LoRA：r=16，alpha=32，dropout=0.1。
-- LoRA target：language_model 下的 nn.Linear，排除视觉模块和 lm_head。
+- LoRA target：language_model 下的 Linear（QLoRA 同时识别 bitsandbytes Linear4bit），排除视觉模块和 lm_head。
 - Per-device batch size：1。
 - Gradient accumulation：8。
 - Epoch：3。
@@ -168,9 +200,15 @@ run_experiment.py 会自动挂载 Google Drive。首次运行会将 Drive 中约
 
 ## 8. 断点恢复与结果保存
 
-默认 run_id：
+默认 BF16 LoRA Run ID 示例：
 
-qwen35_lora_v2_seed42_fold0
+qwen35_bf16_lora_v2_seed42_fold0
+
+QLoRA Run ID 示例：
+
+qwen35_4bit_qlora_v2_seed42_fold0
+
+五折汇总目录分别为 cross_validation_v2_bf16_lora_seed42 和 cross_validation_v2_4bit_qlora_seed42。
 
 train.py 会先在 Drive 中查找最近一个完整同步的 Checkpoint，复制回 Colab 本地后传给 trainer.train(resume_from_checkpoint=...)。完整性标记和文件清单检查不通过的 Checkpoint 不会用于恢复。
 
