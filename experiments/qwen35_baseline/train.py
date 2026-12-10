@@ -328,7 +328,6 @@ def main() -> None:
         seed=args.seed,
         data_seed=args.seed,
         run_name=run_id,
-        logging_dir=str(local_run / "logs" / "tensorboard"),
     )
 
     trainer = ClassBalancedTrainer(
