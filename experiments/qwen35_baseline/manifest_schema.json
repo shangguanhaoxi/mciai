@@ -11,17 +11,20 @@
     "outpatient_text": "Natural-language outpatient first-visit text.",
     "report_text": "cot_ultrasound_text from ultrasound_cot_clean_392_v3.json.",
     "slots_json": "Structured ultrasound observation slots; used only to build weakly supervised evidence_summary.",
-    "needs_manual_check": "Source report flag; true records are excluded from joint report/evidence training and report evaluation.",
-    "report_eligible": "Boolean inverse of needs_manual_check.",
     "image_path": "Absolute path to the unique CDFI_*.png found in the exact case folder.",
     "mask_path": "Expected <case_id>.seg.nrrd path; recorded but not consumed by this baseline.",
     "volume_path": "Expected <case_id>.nrrd path; recorded but not consumed by this baseline."
   },
   "training_tasks": {
     "classification": "One sample per case, all 392 cases.",
-    "joint_generation": "One sample per report_eligible case; current source count is 320.",
-    "joint_target_keys": ["ultrasound_report", "tumor_subtype", "evidence_summary"],
-    "evidence_summary_semantics": "Weakly supervised structured image-observation summary derived from slots; not clinician-annotated causal diagnostic reasoning."
+    "joint_generation": "One joint report/evidence sample per case, all 392 cases; no needs_manual_check filtering.",
+    "joint_target_keys": [
+      "ultrasound_report",
+      "tumor_subtype",
+      "evidence_summary"
+    ],
+    "evidence_summary_semantics": "Weakly supervised structured image-observation summary derived from slots; not clinician-annotated causal diagnostic reasoning.",
+    "examples_per_case": 2
   },
   "split": {
     "method": "StratifiedGroupKFold",
