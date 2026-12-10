@@ -1,5 +1,5 @@
 # Colab 已自带 CUDA 版 PyTorch；不要在这里覆盖安装 torch。
-transformers>=5.25.0
+transformers>=5.27.0
 peft>=0.18.0
 accelerate>=1.10.0
 safetensors>=0.5.3
