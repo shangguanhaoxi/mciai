@@ -85,5 +85,25 @@
     "write_run_status_marker": true,
     "flush_and_unmount_drive_after_all_outputs": true
   },
-  "status": "all_392_cases_used_for_classification_and_joint_generation; v2_run_ids_prevent_resuming_old_filtered_checkpoints; runtime_validation_on_colab_a100_still_required"
+  "status": "supports_bf16_lora_and_4bit_qlora; runtime_model_loading_and_image_backward_smoke_required_on_each_gpu",
+  "finetune_mode_default": "bf16_lora",
+  "finetune_modes": {
+    "bf16_lora": {
+      "recommended_gpu": "A100 40GB",
+      "quantization": null,
+      "base_weight_dtype": "bfloat16",
+      "compute_dtype": "bfloat16"
+    },
+    "4bit_qlora": {
+      "recommended_gpu": "L4 24GB",
+      "quantization": {
+        "library": "bitsandbytes",
+        "bits": 4,
+        "quant_type": "nf4",
+        "double_quant": true
+      },
+      "base_weight_dtype": "4-bit NF4 for eligible Linear layers",
+      "compute_dtype": "bfloat16"
+    }
+  }
 }
