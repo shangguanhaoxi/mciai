@@ -5,13 +5,22 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from drive_sync import (
+try:
+    from .drive_sync import (
     SYNC_MARKER,
     is_complete_sync,
     restore_latest_checkpoint,
     sync_directory_to_drive,
-    sync_file_to_drive,
-)
+        sync_file_to_drive,
+    )
+except ImportError:
+    from drive_sync import (
+        SYNC_MARKER,
+        is_complete_sync,
+        restore_latest_checkpoint,
+        sync_directory_to_drive,
+        sync_file_to_drive,
+    )
 
 
 class DriveSyncTests(unittest.TestCase):
@@ -46,6 +55,18 @@ class DriveSyncTests(unittest.TestCase):
             self.assertIsNotNone(restored)
             self.assertEqual(restored.name, "checkpoint-25")
             self.assertTrue(is_complete_sync(restored))
+
+    def test_manifest_detects_truncated_or_modified_file(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            source = root / "source"
+            source.mkdir()
+            (source / "weights.bin").write_bytes(b"complete-weights")
+            destination = root / "drive" / "checkpoint-5"
+            sync_directory_to_drive(source, destination)
+            self.assertTrue(is_complete_sync(destination))
+            (destination / "weights.bin").write_bytes(b"truncated")
+            self.assertFalse(is_complete_sync(destination))
 
     def test_sync_file_replaces_previous_file(self):
         with tempfile.TemporaryDirectory() as temporary:
