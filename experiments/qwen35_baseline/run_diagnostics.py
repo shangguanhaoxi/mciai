@@ -138,6 +138,18 @@ def main():
     model = PeftModel.from_pretrained(load_qwen_model(args.model_dir, args.mode, training=False),
                                      str(adapter), is_trainable=False)
     model.eval()
+    # Verify the most fragile GPU interfaces before spending hours generating reports.
+    # Use validation rather than a test case for this interface check.
+    preflight_record = partitions["validation"][0]
+    if not (output/"preflight.json").exists():
+        generate(model,processor,messages_for(preflight_record,"classify","no_image"),4)
+        generate(model,processor,messages_for(preflight_record,"classify","full"),4)
+        candidate_scores(model,processor,preflight_record)
+        if not args.skip_probes:
+            extract_features(model,processor,{"train":[preflight_record]},output/"preflight_features")
+        dump(output/"preflight.json",{"status":"passed","case_id":str(preflight_record["case_id"]),
+                                      "vision_probe_interface_checked":not args.skip_probes})
+        print("[preflight] GPU interfaces passed",flush=True)
     summary = {}
     for split, records in partitions.items():
         if split != "train" and split not in args.splits:
@@ -191,10 +203,11 @@ def main():
             summary[split]["candidate_full_suffix"] = label_metrics([r["true_label"] for r in candidates],[r["predicted_full_suffix"] for r in candidates])
         dump(output/"summary.json",summary)
     if not args.skip_probes:
-        features = extract_features(model,processor,partitions,output/"features")
+        probe_partitions = {k:v for k,v in partitions.items() if k=="train" or k in args.splits}
+        features = extract_features(model,processor,probe_partitions,output/"features")
         del model
         torch.cuda.empty_cache()
-        run_probes(features,partitions,output/"probes",args.seed)
+        run_probes(features,probe_partitions,output/"probes",args.seed)
     # Flat metrics for analysis without parsing nested JSON.
     table = []
     for split, variants in summary.items():
