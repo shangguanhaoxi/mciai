@@ -8,6 +8,7 @@ import os
 import random
 import re
 import sys
+import importlib.metadata
 import unicodedata
 from collections import Counter
 from pathlib import Path
@@ -37,6 +38,13 @@ CDFI = ["present", "distribution", "richness_and_pattern"]
 VERSION = "diagnostics_v1"
 VARIANTS = ["full", "no_image", "no_clinical", "gland_only", "shuffle_image", "no_gland", "image_only"]
 MISSING = "<MISSING_OUTPUT>"
+# Exploratory grades, not expert-adjudicated equivalence.
+ORDINAL = {
+    "shape": {"规则":0,"稍欠规则":1,"欠规则":2,"不规则":3},
+    "boundary": {"清":0,"欠清":1,"不清":2},
+    "internal_homogeneity": {"均匀":0,"尚均匀":1,"稍欠均匀":2,"欠均匀":3,"不均匀":4},
+    "posterior_echo": {"明显衰减":-3,"衰减":-2,"稍衰减":-1,"未见明显改变":0,"稍增强":1,"增强":2,"明显增强":3},
+}
 
 
 def dump(path, data):
@@ -114,6 +122,51 @@ def label_metrics(y, p):
                 per_class={c: report[c] for c in CODES})
 
 
+def ordinal_diagnostics(rows):
+    result = {}
+    for field, mapping in ORDINAL.items():
+        distances = []
+        ref_covered = 0
+        for r in rows:
+            ref = norm(r["reference_evidence"][field], field)
+            pred = r["predicted_evidence"]
+            pred = norm(pred.get(field), field) if isinstance(pred, dict) else None
+            if isinstance(ref, str) and ref in mapping:
+                ref_covered += 1
+                if isinstance(pred, str) and pred in mapping:
+                    distances.append(abs(mapping[ref]-mapping[pred]))
+        result[field] = dict(reference_coverage=ref_covered/len(rows),
+                             paired_coverage=len(distances)/len(rows),
+                             paired_n=len(distances),
+                             mean_absolute_grade_error=mean(distances),
+                             adjacent_or_equal_rate=mean([int(d<=1) for d in distances]),
+                             exact_grade_rate=mean([int(d==0) for d in distances]),
+                             mapping=mapping)
+    return result
+
+
+def strict_label(raw):
+    s = str(raw or "").strip()
+    return next((c for c in CODES if s.lower()==c.lower()), "INVALID")
+
+
+def binary_metrics(y, p):
+    malignant = {"ACC","MEC"}
+    tp = sum(a in malignant and b in malignant for a,b in zip(y,p))
+    fn = sum(a in malignant and b in CODES and b not in malignant for a,b in zip(y,p))
+    tn = sum(a not in malignant and b in CODES and b not in malignant for a,b in zip(y,p))
+    fp = sum(a not in malignant and b in malignant for a,b in zip(y,p))
+    inv_pos = sum(a in malignant and b not in CODES for a,b in zip(y,p))
+    inv_neg = sum(a not in malignant and b not in CODES for a,b in zip(y,p))
+    div = lambda n,d: n/d if d else None
+    sensitivity = div(tp,tp+fn+inv_pos)
+    specificity = div(tn,tn+fp+inv_neg)
+    return dict(tp=tp,fn=fn,tn=tn,fp=fp,invalid_malignant=inv_pos,invalid_benign=inv_neg,
+                accuracy=div(tp+tn,len(y)),sensitivity=sensitivity,specificity=specificity,
+                precision=div(tp,tp+fp),f1=div(2*tp,2*tp+fn+fp+inv_pos),
+                balanced_accuracy=mean([sensitivity,specificity]) if sensitivity is not None and specificity is not None else None)
+
+
 def records_metrics(rows):
     y = [r["true_label"] for r in rows]
     cls = label_metrics(y, [r["predicted_label"] for r in rows])
@@ -130,6 +183,10 @@ def records_metrics(rows):
                    cdfi_accuracy={f: mean([x[2][f] for x in raw]) for f in CDFI},
                    cdfi_normalized_accuracy={f: mean([x[3][f] for x in raw]) for f in CDFI},
                    task_label_agreement=mean([int(r["predicted_label"] == r["joint_label"]) for r in rows]))
+    metrics["strict_classification"] = label_metrics(y,[strict_label(r["raw_classification"]) for r in rows])
+    metrics["malignancy_from_subtype"] = binary_metrics(y,[r["predicted_label"] for r in rows])
+    metrics["joint_malignancy_from_subtype"] = binary_metrics(y,[r["joint_label"] for r in rows])
+    metrics["ordinal_diagnostics"] = ordinal_diagnostics(rows)
     metrics["mean_field_accuracy"] = mean(list(metrics["field_accuracy"].values()))
     metrics["mean_normalized_field_accuracy"] = mean(list(metrics["normalized_field_accuracy"].values()))
     return metrics
@@ -277,12 +334,12 @@ def prior_rows(train, target):
     gland_prior = {}
     for gland in sorted({r["gland_code"] for r in train}):
         gland_prior[gland] = Counter(r["subtype"] for r in train if r["gland_code"] == gland).most_common(1)[0][0]
-    rows = []
+    global_rows, gland_rows = [], []
     for r in target:
-        p = gland_prior.get(r["gland_code"], label)
-        joint = json.dumps(dict(ultrasound_report=report, tumor_subtype=p, evidence_summary=fields), ensure_ascii=False)
-        rows.append(row_from_raw(r, label, joint))
-    return rows, dict(report_template=report, field_modes=fields, global_label=label, gland_label=gland_prior)
+        for predicted, rows in [(label,global_rows),(gland_prior.get(r["gland_code"],label),gland_rows)]:
+            joint = json.dumps(dict(ultrasound_report=report, tumor_subtype=predicted, evidence_summary=fields),ensure_ascii=False)
+            rows.append(row_from_raw(r,predicted,joint))
+    return global_rows, gland_rows, dict(report_template=report, field_modes=fields, global_label=label, gland_label=gland_prior)
 
 
 def association(rows, path):
@@ -330,10 +387,19 @@ def main():
     if args.limit < 0 or not re.fullmatch(r"[A-Za-z0-9_-]+",args.tag):
         p.error("Invalid limit/tag")
     from diagnostic_probes import extract_features, run_probes
+    from drive_sync import require_drive_mount
+    require_drive_mount(args.root)
     if not torch.cuda.is_available() or not torch.cuda.is_bf16_supported():
         raise RuntimeError("CUDA BF16 GPU required")
     run = args.root / args.run_id
     adapter = run / "final_adapter"
+    if not (adapter/"_SYNC_COMPLETE.json").is_file():
+        raise RuntimeError("Final adapter lacks completed Drive sync marker")
+    if args.model_dir == Path("/content/models/Qwen3.5-9B") and args.root == Path("/content/drive/MyDrive/data/experiments/qwen35_baseline"):
+        from run_experiment import ensure_model_local
+        ensure_model_local()
+    if not (args.model_dir/"config.json").is_file():
+        raise FileNotFoundError(f"Model snapshot missing: {args.model_dir}")
     manifest = args.root / "data_manifest/manifest.csv"
     splits = args.root / "data_manifest/splits.json"
     config = json.loads((run / "metadata/run_config.json").read_text())
@@ -342,15 +408,27 @@ def main():
     tr, va, te = load_fold_records(load_manifest_records(manifest), splits, args.fold)
     partitions = dict(train=tr, validation=va, test=te)
     if args.limit:
-        if args.limit < 2:
-            p.error("Smoke limit must be at least 2")
-        partitions = {k:v[:args.limit] for k,v in partitions.items()}
+        if args.limit < len(CODES):
+            p.error("Smoke limit must be at least 5 to cover available labels")
+        def smoke_subset(records):
+            rng = random.Random(args.seed)
+            shuffled = list(records)
+            rng.shuffle(shuffled)
+            selected = [next((r for r in shuffled if r["subtype"]==c),None) for c in CODES]
+            selected = [r for r in selected if r is not None]
+            used = {str(r["case_id"]) for r in selected}
+            selected.extend(r for r in shuffled if str(r["case_id"]) not in used)
+            return selected[:args.limit]
+        partitions = {k:smoke_subset(v) for k,v in partitions.items()}
     output = run / (args.tag + (f"_smoke_{args.limit}" if args.limit else ""))
     output.mkdir(parents=True, exist_ok=True)
     fingerprint = dict(version=VERSION, adapter_sha256=digest(adapter/"adapter_model.safetensors"),
                        adapter_config_sha256=digest(adapter/"adapter_config.json"),
                        manifest_sha256=digest(manifest), splits_sha256=digest(splits),
                        script_sha256=digest(Path(__file__)), probe_sha256=digest(Path(__file__).with_name("diagnostic_probes.py")),
+                       base_config_sha256=digest(args.model_dir/"config.json"),
+                       model_dir=str(args.model_dir.resolve()),
+                       library_versions={n:importlib.metadata.version(n) for n in ("torch","transformers","peft","bitsandbytes","scikit-learn","numpy","pandas","scipy")},
                        fold=args.fold, mode=args.mode, seed=args.seed, limit=args.limit, run_id=args.run_id,
                        diagnostic_splits=sorted(set(args.splits)), skip_probes=args.skip_probes)
     meta = output/"config.json"
@@ -394,10 +472,20 @@ def main():
                 # Compare corresponding cases against full inputs, not only aggregate scores.
                 summary[split][variant]["prediction_change_rate"] = mean([int(a["predicted_label"]!=b["predicted_label"]) for a,b in zip(baseline,rows)])
                 summary[split][variant]["report_similarity_to_full"] = mean([rouge_l_char(a["predicted_report"],b["predicted_report"]) for a,b in zip(baseline,rows)])
+                summary[split][variant]["joint_label_change_rate"] = mean([int(a["joint_label"]!=b["joint_label"]) for a,b in zip(baseline,rows)])
+                summary[split][variant]["field_prediction_change_rate"] = {
+                    f:mean([int(key(a["predicted_evidence"].get(f,MISSING) if isinstance(a["predicted_evidence"],dict) else MISSING)!=
+                               key(b["predicted_evidence"].get(f,MISSING) if isinstance(b["predicted_evidence"],dict) else MISSING))
+                            for a,b in zip(baseline,rows)]) for f in FIELDS}
+                paired = Counter()
+                for a,b in zip(baseline,rows):
+                    paired[f'{int(a["predicted_label"]==a["true_label"])}->{int(b["predicted_label"]==b["true_label"])}'] += 1
+                summary[split][variant]["paired_classification_correctness"] = dict(paired)
+                dump(directory/f"{variant}_metrics.json",summary[split][variant])
             dump(output/"summary.json",summary)
-        prior, prior_definition = prior_rows(partitions["train"],records)
+        prior, gland_prior, prior_definition = prior_rows(partitions["train"],records)
         summary[split]["input_free_prior"] = records_metrics(prior)
-        # Joint label in prior uses gland-only statistical mode; classification uses global mode.
+        summary[split]["gland_statistical_prior"] = records_metrics(gland_prior)
         dump(directory/"prior_definition.json",prior_definition)
         if split != "train":
             candidates = cached_stage(directory/"candidate_scores.json",records,lambda r:candidate_scores(model,processor,r))
@@ -420,7 +508,8 @@ def main():
                               normalized_field_accuracy=m.get("mean_normalized_field_accuracy"),
                               joint_accuracy=m.get("joint_classification",{}).get("accuracy")))
     pd.DataFrame(table).to_csv(output/"comparison.csv",index=False,encoding="utf-8-sig")
-    dump(output/"status.json",{"status":"completed","note":"Exploratory test diagnostics; no baseline weights changed."})
+    dump(output/"status.json",{"status":"completed","note":"Exploratory test diagnostics; no baseline weights changed.",
+                                "probe_status":"skipped" if args.skip_probes else "completed"})
     print(f"[完成] {output}",flush=True)
 
 
