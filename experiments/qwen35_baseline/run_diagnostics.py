@@ -300,16 +300,25 @@ def candidate_scores(model, processor, record):
             raise RuntimeError("Candidate prompt prefix mismatch; refuse misaligned scoring")
         inputs = to_device(inputs, model.device)
         outputs = model(**inputs, use_cache=False)
-        # Score the complete assistant suffix (including template terminators).
         targets = inputs["input_ids"][:, n:]
         logits = outputs.logits[:, n-1:-1, :].float()
         logp = logits.log_softmax(-1).gather(-1, targets.unsqueeze(-1)).squeeze(-1)
-        scores[label] = {"sum_logp": float(logp.sum().cpu()), "mean_logp": float(logp.mean().cpu()),
-                         "suffix_tokens": int(targets.numel())}
+        # Keep both label-only and full assistant-suffix scores. Decode to locate
+        # the label end instead of assuming all labels have identical token counts.
+        label_tokens = next((k for k in range(1,targets.shape[-1]+1)
+                            if processor.tokenizer.decode(targets[0,:k].tolist(),skip_special_tokens=True).strip()==label),None)
+        if label_tokens is None:
+            raise RuntimeError(f"Cannot identify candidate label token boundary: {label}")
+        scores[label] = {"sum_logp": float(logp[:,:label_tokens].sum().cpu()),
+                         "mean_logp": float(logp[:,:label_tokens].mean().cpu()),
+                         "full_suffix_sum_logp": float(logp.sum().cpu()),
+                         "full_suffix_mean_logp": float(logp.mean().cpu()),
+                         "label_tokens": label_tokens, "suffix_tokens": int(targets.numel())}
         del outputs, logits, logp
     return dict(case_id=str(record["case_id"]), true_label=record["subtype"], scores=scores,
                 predicted_sum=max(CODES, key=lambda c: scores[c]["sum_logp"]),
-                predicted_mean=max(CODES, key=lambda c: scores[c]["mean_logp"]))
+                predicted_mean=max(CODES, key=lambda c: scores[c]["mean_logp"]),
+                predicted_full_suffix=max(CODES,key=lambda c:scores[c]["full_suffix_sum_logp"]))
 
 
 def cached_stage(path, records, fn):
@@ -491,6 +500,7 @@ def main():
             candidates = cached_stage(directory/"candidate_scores.json",records,lambda r:candidate_scores(model,processor,r))
             summary[split]["candidate_sum"] = label_metrics([r["true_label"] for r in candidates],[r["predicted_sum"] for r in candidates])
             summary[split]["candidate_mean"] = label_metrics([r["true_label"] for r in candidates],[r["predicted_mean"] for r in candidates])
+            summary[split]["candidate_full_suffix"] = label_metrics([r["true_label"] for r in candidates],[r["predicted_full_suffix"] for r in candidates])
         dump(output/"summary.json",summary)
     if not args.skip_probes:
         features = extract_features(model,processor,partitions,output/"features")
