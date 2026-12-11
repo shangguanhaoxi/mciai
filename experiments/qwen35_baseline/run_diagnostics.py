@@ -71,6 +71,10 @@ def main():
     p = argparse.ArgumentParser()
     p.add_argument("--root", type=Path, default=Path("/content/drive/MyDrive/data/experiments/qwen35_baseline"))
     p.add_argument("--model-dir", type=Path, default=Path("/content/models/Qwen3.5-9B"))
+    p.add_argument("--manifest", type=Path, default=None)
+    p.add_argument("--splits-file", type=Path, default=None)
+    p.add_argument("--image-root", type=Path, default=None)
+    p.add_argument("--adapter-dir", type=Path, default=None)
     p.add_argument("--run-id", default="qwen35_4bit_qlora_v2_seed42_fold0")
     p.add_argument("--fold", type=int, default=0)
     p.add_argument("--mode", choices=["4bit_qlora","bf16_lora"], default="4bit_qlora")
@@ -88,7 +92,7 @@ def main():
     if not torch.cuda.is_available() or not torch.cuda.is_bf16_supported():
         raise RuntimeError("CUDA BF16 GPU required")
     run = args.root / args.run_id
-    adapter = run / "final_adapter"
+    adapter = args.adapter_dir or (run / "final_adapter")
     if not (adapter/"_SYNC_COMPLETE.json").is_file():
         raise RuntimeError("Final adapter lacks completed Drive sync marker")
     if args.model_dir == Path("/content/models/Qwen3.5-9B") and args.root == Path("/content/drive/MyDrive/data/experiments/qwen35_baseline"):
@@ -96,12 +100,26 @@ def main():
         ensure_model_local()
     if not (args.model_dir/"config.json").is_file():
         raise FileNotFoundError(f"Model snapshot missing: {args.model_dir}")
-    manifest = args.root / "data_manifest/manifest.csv"
-    splits = args.root / "data_manifest/splits.json"
+    manifest = args.manifest or (args.root / "data_manifest/manifest.csv")
+    splits = args.splits_file or (args.root / "data_manifest/splits.json")
+    if not manifest.is_file() or not splits.is_file():
+        raise FileNotFoundError(f"Manifest/splits missing: {manifest}, {splits}")
+    if args.image_root is not None and not args.image_root.is_dir():
+        raise FileNotFoundError(f"Local image root missing: {args.image_root}")
     config = json.loads((run / "metadata/run_config.json").read_text())
     if config["finetune_mode"] != args.mode or int(config["fold"]) != args.fold:
         raise RuntimeError("Run mode/fold mismatch")
-    tr, va, te = load_fold_records(load_manifest_records(manifest), splits, args.fold)
+    records = load_manifest_records(manifest)
+    if args.image_root is not None:
+        for record in records:
+            relative = record.get("image_relative_path")
+            if not relative:
+                raise RuntimeError(f"Manifest lacks image_relative_path for case {record.get('case_id')}")
+            local_image = (args.image_root / relative).resolve()
+            if not local_image.is_file():
+                raise FileNotFoundError(f"Local image missing: {local_image}")
+            record["image_path"] = str(local_image)
+    tr, va, te = load_fold_records(records, splits, args.fold)
     partitions = dict(train=tr, validation=va, test=te)
     if args.limit:
         if args.limit < len(CODES):
@@ -127,7 +145,9 @@ def main():
                        model_dir=str(args.model_dir.resolve()),
                        library_versions={n:importlib.metadata.version(n) for n in ("torch","transformers","peft","bitsandbytes","scikit-learn","numpy","pandas","scipy")},
                        fold=args.fold, mode=args.mode, seed=args.seed, limit=args.limit, run_id=args.run_id,
-                       diagnostic_splits=sorted(set(args.splits)), skip_probes=args.skip_probes)
+                       diagnostic_splits=sorted(set(args.splits)), skip_probes=args.skip_probes,
+                       image_root=str(args.image_root.resolve()) if args.image_root else None,
+                       adapter_dir=str(adapter.resolve()))
     meta = output/"config.json"
     if meta.exists() and json.loads(meta.read_text()) != fingerprint:
         raise RuntimeError("Existing diagnostic cache has a different configuration; use a new --tag")
