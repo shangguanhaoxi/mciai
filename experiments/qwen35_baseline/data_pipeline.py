@@ -33,12 +33,12 @@ LABEL_TO_ID = {item["code"]: item["id"] for item in LABELS}
 ID_TO_LABEL = {item["id"]: item["code"] for item in LABELS}
 GLAND_NAMES = {"PG": "腮腺", "SMG": "颌下腺"}
 
-SYSTEM_CLASSIFY = """你是唾液腺超声辅助分析模型。根据用户提供的门诊初诊信息、腺体部位和CDFI超声图像，预测病理亚型。
+SYSTEM_CLASSIFY = """你是唾液腺超声辅助分析模型。根据用户提供的门诊初诊信息、二维灰阶超声（B-mode）和彩色多普勒血流成像（CDFI），预测病理亚型。
 只允许从以下五个标签中选择一个，并且只输出标签代码，不输出解释或其他文字：
 ACC、BCA、MEC、PA、Warthin。
 不得将病理标签或病理结果作为输入；不得臆造图像中不可见的特征。"""
 
-SYSTEM_JOINT = """你是唾液腺超声辅助分析模型。根据用户提供的门诊初诊信息、腺体部位和CDFI超声图像，完成超声描述、病理亚型预测和影像证据摘要。
+SYSTEM_JOINT = """你是唾液腺超声辅助分析模型。根据用户提供的门诊初诊信息、二维灰阶超声（B-mode）和彩色多普勒血流成像（CDFI），完成超声描述、病理亚型预测和影像证据摘要。
 必须只输出一个合法JSON对象，不要使用Markdown代码围栏。JSON必须包含且仅包含以下三个键：
 1. ultrasound_report：中文超声影像描述，只描述图像能够支持的超声表现，不要把触诊信息写入超声报告。
 2. tumor_subtype：只能是ACC、BCA、MEC、PA、Warthin之一。
@@ -72,8 +72,6 @@ def evidence_payload(slots: dict[str, Any]) -> dict[str, Any]:
 
 def make_user_content(record: dict[str, Any], image: Image.Image, task: str) -> list[dict[str, Any]]:
     clinical = str(record.get("outpatient_text", "")).strip()
-    gland_code = str(record.get("gland_code", "")).strip()
-    gland = gland_name(gland_code)
     if task == "classify":
         instruction = "任务：判断肿瘤病理亚型，只输出一个类别代码。"
     elif task == "joint":
@@ -82,11 +80,14 @@ def make_user_content(record: dict[str, Any], image: Image.Image, task: str) -> 
         raise ValueError(f"未知任务类型：{task}")
 
     text = (
-        f"腺体部位：{gland}（{gland_code}）。\n"
         f"门诊初诊信息：{clinical}\n"
         f"{instruction}"
     )
+    from dual_image_io import load_bmode
     return [
+        {"type": "text", "text": "图像1：二维灰阶超声（B-mode）。"},
+        {"type": "image", "image": load_bmode(record)},
+        {"type": "text", "text": "图像2：彩色多普勒血流成像（CDFI）。"},
         {"type": "image", "image": image},
         {"type": "text", "text": text},
     ]
@@ -184,6 +185,11 @@ class MultimodalSFTDataset(Dataset):
         full_messages = messages + [{"role": "assistant", "content": make_target(record, task)}]
         full = apply_chat_template(self.processor, full_messages, add_generation_prompt=False)
 
+        from dual_image_io import check_grid
+        check_grid(prompt)
+        check_grid(full)
+        if full["input_ids"].shape[-1] > self.max_length:
+            raise RuntimeError(f"Dual-image sample would truncate target: {record.get('case_id')} {task}; increase max_length")
         prompt_ids = prompt["input_ids"]
         full_ids = full["input_ids"]
         if prompt_ids.ndim != 2 or full_ids.ndim != 2:
