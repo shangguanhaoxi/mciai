@@ -146,6 +146,8 @@ def generate_one(
         image = source.convert("RGB")
     messages = make_messages(record, image, task)
     inputs = apply_chat_template(processor, messages, add_generation_prompt=True)
+    from dual_image_io import check_grid
+    check_grid(inputs)
     inputs = to_device(inputs, model.device)
     prompt_length = int(inputs["input_ids"].shape[-1])
     pad_id = processor.tokenizer.pad_token_id
@@ -195,12 +197,15 @@ def main() -> None:
 
     require_drive_mount(args.drive_experiment_root)
     args.finetune_mode = validate_finetune_mode(args.finetune_mode)
-    run_id = args.run_id or build_run_id(args.finetune_mode, "v2", args.seed, args.fold)
+    run_id = args.run_id or build_run_id(args.finetune_mode, "dual_image_v1", args.seed, args.fold)
     local_run = args.local_run_root / run_id
     drive_run = args.drive_experiment_root / run_id
     require_drive_mount(drive_run)
 
+    from dual_image_io import INPUT_PROTOCOL
     run_config_path = drive_run / "metadata" / "run_config.json"
+    if not run_config_path.is_file() or json.loads(run_config_path.read_text(encoding="utf-8")).get("input_protocol") != INPUT_PROTOCOL:
+        raise RuntimeError("Adapter is not from this dual-image training protocol")
     if run_config_path.is_file():
         saved_mode = json.loads(run_config_path.read_text(encoding="utf-8")).get("finetune_mode", "bf16_lora")
         if saved_mode != args.finetune_mode:
