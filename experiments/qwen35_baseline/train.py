@@ -80,7 +80,7 @@ def load_manifest_records(path: Path) -> list[dict[str, Any]]:
     frame = pd.read_csv(path, dtype={"case_id": str, "patient_id": str})
     required = {
         "case_id", "patient_id", "gland_code", "subtype", "label_id",
-        "outpatient_text", "report_text", "slots_json", "image_path",
+        "outpatient_text", "report_text", "slots_json", "image_path", "volume_path",
     }
     missing = required - set(frame.columns)
     if missing:
@@ -182,13 +182,17 @@ def main() -> None:
     if not args.manifest.is_file() or not args.splits.is_file():
         raise FileNotFoundError("Manifest 或 splits.json 不存在，请先运行 build_manifest.py。")
 
-    run_id = args.run_id or build_run_id(args.finetune_mode, "v2", args.seed, args.fold)
+    run_id = args.run_id or build_run_id(args.finetune_mode, "dual_image_v1", args.seed, args.fold)
     local_run = args.local_run_root / run_id
     drive_run = args.drive_experiment_root / run_id
     local_run.mkdir(parents=True, exist_ok=True)
     require_drive_mount(drive_run)
 
     records = load_manifest_records(args.manifest)
+    from dual_image_io import audit_images, INPUT_PROTOCOL
+    if "dual_image" not in run_id:
+        raise ValueError("Use a new run-id containing dual_image; do not reuse old checkpoints")
+    audit_images(records)
     train_records, val_records, test_records = load_fold_records(records, args.splits, args.fold)
     if args.max_train_examples > 0:
         train_records = train_records[: args.max_train_examples]
@@ -235,6 +239,11 @@ def main() -> None:
     train_dataset = MultimodalSFTDataset(train_records, processor, args.max_length, include_joint=True)
     val_dataset = MultimodalSFTDataset(val_records, processor, args.max_length, include_joint=True)
     collator = MultimodalCollator(processor)
+    # Verify both SFT targets before starting optimizer steps.
+    for dataset in (train_dataset, val_dataset):
+        for index in (0, 1):
+            item = dataset[index]
+            print(f"[dual-image preflight] grid={item['image_grid_thw'].tolist()} tokens={item['input_ids'].shape[-1]} supervised={int((item['labels']!=-100).sum())}")
     if len(train_dataset) == 0 or len(val_dataset) == 0:
         raise RuntimeError("多任务数据集为空。")
     print(
@@ -244,6 +253,7 @@ def main() -> None:
 
     run_metadata = {
         "run_id": run_id,
+        "input_protocol": INPUT_PROTOCOL,
         "fold": args.fold,
         "seed": args.seed,
         "model_id": "Qwen/Qwen3.5-9B",
