@@ -153,7 +153,7 @@ def main():
                        fold=args.fold, mode=args.mode, seed=args.seed, limit=args.limit, run_id=args.run_id,
                        diagnostic_splits=sorted(set(args.splits)), skip_probes=args.skip_probes,
                        batch_size=args.batch_size, workers=args.workers, parity_cases=args.parity_cases,
-                       strict_serial=args.strict_serial, batch_sha256=digest(Path(__file__).with_name("diagnostic_batch.py")),
+                       strict_serial=args.strict_serial, fast_probe_sha256=digest(Path(__file__).with_name("diagnostic_probes_fast.py")), batch_sha256=digest(Path(__file__).with_name("diagnostic_batch.py")),
                        image_root=str(args.image_root.resolve()) if args.image_root else None,
                        adapter_dir=str(adapter.resolve()))
     meta = output/"config.json"
@@ -258,7 +258,11 @@ def main():
         features = extract_features(model,processor,probe_partitions,output/"features")
         del model
         torch.cuda.empty_cache()
-        run_probes(features,probe_partitions,output/"probes",args.seed)
+        if args.strict_serial:
+            run_probes(features,probe_partitions,output/"probes",args.seed)
+        else:
+            from diagnostic_probes_fast import run_probes as fast_probes
+            fast_probes(features,probe_partitions,output/"probes",args.seed,args.workers)
     # Flat metrics for analysis without parsing nested JSON.
     table = []
     for split, variants in summary.items():
