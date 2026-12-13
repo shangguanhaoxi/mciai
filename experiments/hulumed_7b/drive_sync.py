@@ -1,10 +1,11 @@
 #!/usr/bin/env python
 # -*- coding: utf-8 -*-
-"""将训练 Checkpoint、LoRA Adapter、日志和测试结果同步到 Google Drive。
+"""Model-agnostic Drive synchronization for the Hulu-Med experiment.
 
-推荐：模型和训练临时文件写入 Colab 本地磁盘；每次 Trainer 保存 Checkpoint 后，
-再将完整 Checkpoint 同步到已挂载的 Google Drive。Drive 中只有带有
-_SYNC_COMPLETE.json 的 Checkpoint 才会被视为可恢复。
+Keep temporary training files on Colab local storage and sync complete Trainer
+checkpoints, adapters, logs and evaluation artifacts to the mounted Google Drive.
+Only checkpoints containing _SYNC_COMPLETE.json are considered resumable.
+This helper is vendored into this model directory to avoid importing Baseline code.
 """
 from __future__ import annotations
 
