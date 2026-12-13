@@ -38,6 +38,7 @@ from drive_sync import (  # noqa: E402
     restore_latest_checkpoint,
     save_final_artifacts,
     sync_directory_to_drive,
+    sync_file_to_drive,
     write_json,
 )
 from data_access import LABEL_TO_ID, load_fold_records, load_manifest_records, sha256_file  # noqa: E402
@@ -370,7 +371,8 @@ def main() -> None:
         "labels": LABELS,
         "label_to_id": LABEL_TO_ID,
     })
-    sync_directory_to_drive(metadata_dir, drive_run / "metadata")
+    sync_file_to_drive(metadata_dir / "run_config.json", drive_run / "metadata" / "run_config.json")
+    sync_file_to_drive(metadata_dir / "label_mapping.json", drive_run / "metadata" / "label_mapping.json")
 
     training_args = TrainingArguments(
         output_dir=str(local_run),
