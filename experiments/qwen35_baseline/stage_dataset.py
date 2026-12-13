@@ -58,7 +58,8 @@ def main():
     json.loads(split_bytes)
     def stage(r):
         case=r["case_id"]
-        if not case.isdigit():
+        import re
+        if not re.fullmatch(r"[A-Za-z0-9_-]+", case) or case in {".", ".."}:
             raise ValueError(f"Unsafe case ID: {case}")
         b=Path(r["volume_path"])
         c=Path(r["image_path"])
