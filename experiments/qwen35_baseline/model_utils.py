@@ -45,6 +45,7 @@ def load_qwen_model(
     finetune_mode: str,
     *,
     training: bool,
+    force_gpu: bool = False,
 ) -> Any:
     """加载 BF16 或 NF4 4-bit 基座；训练时将单卡模型显式放在当前 GPU。"""
     mode = validate_finetune_mode(finetune_mode)
@@ -59,7 +60,7 @@ def load_qwen_model(
     if quantization_config is not None:
         kwargs["quantization_config"] = quantization_config
 
-    if training:
+    if training or force_gpu:
         # 训练是单 GPU 场景。避免 device_map='auto' 将部分模块分派到 CPU。
         kwargs["device_map"] = {"": torch.cuda.current_device()}
     else:
