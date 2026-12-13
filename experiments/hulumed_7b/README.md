@@ -1,26 +1,26 @@
 # Hulu-Med-7B: MCIAI BF16 LoRA comparison experiment
 
 This directory is an independent MCIAI implementation for Hulu-Med-7B. It follows
-\`docs/vlm_comparison_training_protocol.md\` and uses the already completed
+`docs/vlm_comparison_training_protocol.md` and uses the already completed
 EchoVLM V2 7B run as the hyperparameter reference. It does not modify the EchoVLM
 or Qwen3.5 experiment directories.
 
 ## 1. Upstream model and implementation
 
-- Model: \`ZJU-AI4H/Hulu-Med-7B\`
+- Model: `ZJU-AI4H/Hulu-Med-7B`
 - Official repository: https://github.com/ZJUI-AI4H/Hulu-Med
 - Model weights: https://huggingface.co/ZJU-AI4H/Hulu-Med-7B
-- Official Transformers class: \`HulumedQwen2ForCausalLM\`
-- Official processor: \`HulumedProcessor\`
-- Model type: \`hulumed_qwen2\`
+- Official Transformers class: `HulumedQwen2ForCausalLM`
+- Official processor: `HulumedProcessor`
+- Model type: `hulumed_qwen2`
 - The official model repository provides model/processor custom code and inference examples,
   but no MCIAI-manifest-specific LoRA SFT trainer. The training/evaluation adapter in this
   directory is implemented for this project.
 
 The official model uses a Qwen2 decoder with a separate Hulu-Med vision encoder and
-multimodal projector. The Qwen2 decoder is exposed at \`model.get_model().layers\`.
+multimodal projector. The Qwen2 decoder is exposed at `model.get_model().layers`.
 LoRA is injected only into Linear modules inside those decoder blocks. The vision encoder,
-multimodal projector and \`lm_head\` remain frozen/excluded.
+multimodal projector and `lm_head` remain frozen/excluded.
 
 ## 2. Comparison protocol
 
@@ -39,7 +39,7 @@ The following values match the completed EchoVLM V2 7B experiment:
 | Weight decay | 0.01 |
 | Optimizer | adamw_torch |
 | Scheduler | cosine |
-| Warmup argument | \`warmup_steps=0.05\` |
+| Warmup argument | `warmup_steps=0.05` |
 | Max sequence length | 2048 |
 | Gradient checkpointing | true |
 | Gradient checkpointing use_reentrant | false |
@@ -54,7 +54,7 @@ The following values match the completed EchoVLM V2 7B experiment:
 
 ### Warmup note
 
-The EchoVLM configuration passes \`warmup_steps=0.05\`, not \`warmup_ratio=0.05\`.
+The EchoVLM configuration passes `warmup_steps=0.05`, not `warmup_ratio=0.05`.
 This Hulu-Med implementation preserves that exact argument and records the Transformers
 version in run metadata. It must not be described as a 5% warmup ratio. If the comparison
 protocol is later changed to a true warmup ratio, all models intended for direct comparison
@@ -63,7 +63,7 @@ must be rerun under the new protocol.
 ### Transformers version note
 
 The official Hulu-Med custom model configuration declares Transformers 4.51.2.
-Therefore this experiment pins \`transformers==4.51.2\` instead of inheriting the newer
+Therefore this experiment pins `transformers==4.51.2` instead of inheriting the newer
 Transformers dependency used by EchoVLM. Training hyperparameters and data protocol remain
 aligned, but the library version is architecture-driven and is recorded per run. This is
 a software-stack difference, not a change to the declared optimizer or training budget.
@@ -81,8 +81,8 @@ The default expected dataset size is 392 cases. The loader verifies:
 Each case creates two SFT samples:
 
 1. Classification: output exactly one of ACC, BCA, MEC, PA or Warthin.
-2. Joint generation: output a JSON object with \`ultrasound_report\`, \`tumor_subtype\` and
-   \`evidence_summary\`.
+2. Joint generation: output a JSON object with `ultrasound_report`, `tumor_subtype` and
+   `evidence_summary`.
 
 Image order is fixed:
 
@@ -96,7 +96,7 @@ min_tokens 16, max_tokens 16384, image_merge_size 1). EchoVLM's min_pixels/max_p
 settings are not copied because they belong to its Qwen2.5-VL processor.
 
 The official Hulu-Med processor is called with:
-\`processor(conversation=..., images=[bmode, cdfi], return_labels=True)\`.
+`processor(conversation=..., images=[bmode, cdfi], return_labels=True)`.
 Its assistant-only labels and image modality metadata are used directly. The pipeline checks
 that exactly two image grids are returned and rejects any sample longer than 2048 tokens. It never silently
 truncates a prompt, image tokens or Assistant target. If samples exceed 2048, inspect the
@@ -139,7 +139,7 @@ The model weights must already be present at:
 
 Download the complete official model repository, not just the Safetensors shards. It must
 include the model configuration, tokenizer, processor configuration, and custom Python
-files referenced by \`auto_map\`.
+files referenced by `auto_map`.
 
 ## 5. Preflight and tests
 
@@ -155,7 +155,7 @@ python experiments/hulumed_7b/preflight.py \
 ~~~
 
 This stage does not load the 7B model. It checks all image pairs only when
-\`--audit-all-images\` is supplied; training always performs an initial sample audit and
+`--audit-all-images` is supplied; training always performs an initial sample audit and
 checks the remaining pairs lazily as they are read.
 
 ### 5.2 Run CPU/unit tests
@@ -186,8 +186,9 @@ python experiments/hulumed_7b/smoke_test.py \
 ~~~
 
 This requires a BF16-capable CUDA GPU and the downloaded model. It loads the real model and
-processor, injects LoRA, executes one dual-image forward/backward pass, checks finite LoRA
-gradients, and performs a short classification generation. Run this before a long training
+processor, injects LoRA, executes dual-image forward/backward passes for both classification
+and joint-generation targets, checks finite non-zero LoRA gradients, and performs a short
+generation sanity check. Run this before a long training
 job and after changing the model or Processor dependencies.
 
 ## 6. Train and evaluate one fold
@@ -232,11 +233,11 @@ python -u experiments/hulumed_7b/evaluate.py \
 Evaluation uses the same joint-generation test protocol as the completed EchoVLM evaluator:
 one joint JSON generation per case, with the primary five-class prediction extracted from
 the JSON field `tumor_subtype`. It reports Accuracy, Macro-F1, Weighted-F1, Balanced Accuracy,
-confusion matrices, joint JSON parse rate, character ROUGE-L, and structured evidence field metrics. Reference fields marked \`未提及\` or null are excluded from field-level
+confusion matrices, joint JSON parse rate, character ROUGE-L, and structured evidence field metrics. Reference fields marked `未提及` or null are excluded from field-level
 evidence denominators, matching the VLM comparison protocol.
 
 Test is used only for final evaluation; it is not used to select checkpoints or tune
-hyperparameters. Use \`--split validation\` only for validation diagnostics.
+hyperparameters. Use `--split validation` only for validation diagnostics.
 
 ## 7. Run all five folds and aggregate OOF results
 
@@ -251,7 +252,7 @@ python experiments/hulumed_7b/run_cv.py \
 ~~~
 
 For each fold, the runner trains (or skips an already completed training run), evaluates
-the corresponding Test split, and then calls \`summarize_cv.py\`.
+the corresponding Test split, and then calls `summarize_cv.py`.
 
 The OOF summarizer rejects duplicate case IDs across test folds and, by default, requires
 392 unique cases. It saves:
@@ -279,14 +280,14 @@ Use a new Run ID whenever the model revision, Manifest, split file, training hyp
 LoRA targets or protocol changes. The training script stores an immutable configuration
 fingerprint and refuses to resume a mismatched checkpoint.
 
-Evaluation refuses to overwrite a non-empty result directory. Use a new \`--tag\` for a new
+Evaluation refuses to overwrite a non-empty result directory. Use a new `--tag` for a new
 evaluation attempt. Do not delete historical outputs to make a rerun fit the same path.
 
 ## 9. Current implementation status and known limits
 
-- Unit tests are authored in \`tests/\`; they should be run in the Colab environment after
+- Unit tests are authored in `tests/`; they should be run in the Colab environment after
   dependency installation.
-- \`smoke_test.py\` is the required real-checkpoint integration test before long training.
+- `smoke_test.py` is the required real-checkpoint integration test before long training.
 - No GPU training or real-weight smoke test is claimed to have been executed by the repository
   authoring step. Validate the actual downloaded checkpoint and Colab environment first.
 - Hulu-Med uses its own official Transformers custom code and therefore a model-specific
