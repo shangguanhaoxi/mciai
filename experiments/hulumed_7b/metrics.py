@@ -190,17 +190,28 @@ def evidence_metrics(
     }
     total_fields = sum(total.values())
     total_correct = sum(correct.values())
+    exact_rate = exact_count / eligible_case_count if eligible_case_count else None
+    parse_rate = parsed_count / len(references) if references else None
+    note = "Reference fields equal to 未提及 or null are excluded from field-level denominators."
     return {
-        "parsed_evidence_count": parsed_count,
-        "evidence_parse_rate": parsed_count / len(references) if references else None,
-        "eligible_case_count": eligible_case_count,
+        # Names aligned with the completed EchoVLM evaluator.
+        "parsed_count": parsed_count,
+        "exact_match_count": exact_count,
+        "exact_match_rate": exact_rate,
+        "exact_match_case_denominator": eligible_case_count,
         "field_accuracy": field_accuracy,
+        "field_denominator": total,
+        "note": note,
+        # Additional explicit aliases for auditability.
+        "parsed_evidence_count": parsed_count,
+        "evidence_parse_rate": parse_rate,
+        "eligible_case_count": eligible_case_count,
         "field_correct": correct,
         "field_total": total,
         "micro_field_accuracy": total_correct / total_fields if total_fields else None,
-        "case_exact_match": exact_count / eligible_case_count if eligible_case_count else None,
+        "case_exact_match": exact_rate,
         "case_exact_match_count": exact_count,
-        "missing_reference_semantics": "Reference fields equal to 未提及 or null are excluded from field-level denominators.",
+        "missing_reference_semantics": note,
     }
 
 
