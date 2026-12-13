@@ -229,12 +229,10 @@ python -u experiments/hulumed_7b/evaluate.py \
   --tag test_v1
 ~~~
 
-Evaluation performs both classification-only generation and joint JSON generation.
-For direct comparability with the completed EchoVLM evaluator, the primary classification
-metrics are calculated from the joint JSON field `tumor_subtype`. The classification-only
-prompt result is saved separately as a diagnostic and must not replace the primary metric.
-The evaluator reports Accuracy, Macro-F1, Weighted-F1, Balanced Accuracy, confusion matrices,
-joint JSON parse rate, character ROUGE-L, and structured evidence field metrics. Reference fields marked \`未提及\` or null are excluded from field-level
+Evaluation uses the same joint-generation test protocol as the completed EchoVLM evaluator:
+one joint JSON generation per case, with the primary five-class prediction extracted from
+the JSON field `tumor_subtype`. It reports Accuracy, Macro-F1, Weighted-F1, Balanced Accuracy,
+confusion matrices, joint JSON parse rate, character ROUGE-L, and structured evidence field metrics. Reference fields marked \`未提及\` or null are excluded from field-level
 evidence denominators, matching the VLM comparison protocol.
 
 Test is used only for final evaluation; it is not used to select checkpoints or tune
