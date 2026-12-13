@@ -230,6 +230,7 @@ def main() -> None:
     evidence_total: dict[str, int] = {}
     evidence_parsed = 0
     evidence_exact = 0
+    evidence_case_total = 0
     json_parse_count = 0
 
     for record, raw in zip(eval_records, raw_outputs):
@@ -245,23 +246,26 @@ def main() -> None:
 
         if isinstance(predicted_evidence, dict):
             evidence_parsed += 1
-            observed_fields = {
-                key: value for key, value in true_flat.items()
-                if value is not None and not (isinstance(value, str) and value.strip() == "未提及")
-            }
-            for key, true_value in observed_fields.items():
-                evidence_total[key] = evidence_total.get(key, 0) + 1
-                if key in pred_flat and json.dumps(pred_flat[key], ensure_ascii=False, sort_keys=True) == json.dumps(
-                    true_value, ensure_ascii=False, sort_keys=True
-                ):
-                    evidence_correct[key] = evidence_correct.get(key, 0) + 1
-            if observed_fields and all(
-                key in pred_flat and json.dumps(pred_flat[key], ensure_ascii=False, sort_keys=True) == json.dumps(
-                    value, ensure_ascii=False, sort_keys=True
-                )
-                for key, value in observed_fields.items()
-            ):
-                evidence_exact += 1
+        observed_fields = {
+            key: value for key, value in true_flat.items()
+            if value is not None and not (isinstance(value, str) and value.strip() == "未提及")
+        }
+        if observed_fields:
+            evidence_case_total += 1
+        for key, true_value in observed_fields.items():
+            # Count every observed reference field, including a missing/invalid model field as incorrect.
+            evidence_total[key] = evidence_total.get(key, 0) + 1
+            if isinstance(predicted_evidence, dict) and key in pred_flat and json.dumps(
+                pred_flat[key], ensure_ascii=False, sort_keys=True
+            ) == json.dumps(true_value, ensure_ascii=False, sort_keys=True):
+                evidence_correct[key] = evidence_correct.get(key, 0) + 1
+        if observed_fields and isinstance(predicted_evidence, dict) and all(
+            key in pred_flat and json.dumps(pred_flat[key], ensure_ascii=False, sort_keys=True) == json.dumps(
+                value, ensure_ascii=False, sort_keys=True
+            )
+            for key, value in observed_fields.items()
+        ):
+            evidence_exact += 1
 
         score = rouge_l_char(record["report_text"], predicted_report)
         report_scores.append(score)
@@ -315,7 +319,8 @@ def main() -> None:
     evidence_metrics = {
         "parsed_count": evidence_parsed,
         "exact_match_count": evidence_exact,
-        "exact_match_rate": evidence_exact / len(eval_records) if eval_records else None,
+        "exact_match_rate": evidence_exact / evidence_case_total if evidence_case_total else None,
+        "exact_match_case_denominator": evidence_case_total,
         "field_accuracy": {
             key: evidence_correct.get(key, 0) / count if count else None
             for key, count in evidence_total.items()
