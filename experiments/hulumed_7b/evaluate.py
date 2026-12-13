@@ -12,6 +12,7 @@ import sys
 from pathlib import Path
 from typing import Any
 
+import pandas as pd
 import torch
 from peft import PeftModel
 from transformers import set_seed
@@ -24,7 +25,13 @@ from drive_sync import require_drive_mount, write_json  # noqa: E402
 from data_access import load_fold_records, load_manifest_records, sha256_file  # noqa: E402
 from data_pipeline import evidence_payload, make_conversation  # noqa: E402
 from dual_image_io import INPUT_PROTOCOL, load_case_images  # noqa: E402
-from metrics import classification_metrics, evidence_metrics, extract_json_object, report_metrics  # noqa: E402
+from metrics import (  # noqa: E402
+    classification_metrics,
+    evidence_metrics,
+    extract_json_object,
+    report_metrics,
+    rouge_l_char,
+)
 from model_utils import load_hulumed_model, load_hulumed_processor, require_bf16_cuda  # noqa: E402
 
 
@@ -84,15 +91,18 @@ def generate_one(
         add_generation_prompt=True,
         return_tensors="pt",
     )
-    if "modals" not in encoded:
+    if "grid_sizes" in encoded and "modals" not in encoded:
         encoded["modals"] = ["image"] * int(encoded["grid_sizes"].shape[0])
-    input_ids_for_length_check = encoded["input_ids"]
-    if int(input_ids_for_length_check.shape[-1]) > max_length:
+    if "input_ids" not in encoded:
+        raise RuntimeError("HulumedProcessor did not return input_ids.")
+    prompt_length = int(encoded["input_ids"].shape[-1])
+    if prompt_length > max_length:
         raise RuntimeError(
             f"Evaluation prompt exceeds max_length={max_length}: "
-            f"case={record['case_id']} task={task} tokens={input_ids_for_length_check.shape[-1]}. "
+            f"case={record['case_id']} task={task} tokens={prompt_length}. "
             "No silent truncation is allowed."
         )
+
     required = {"input_ids", "pixel_values", "grid_sizes", "merge_sizes", "modals"}
     missing = required - set(encoded.keys())
     if missing:
@@ -101,10 +111,15 @@ def generate_one(
     inputs = _move_inputs_to_cuda(encoded)
     if inputs["input_ids"].ndim == 1:
         inputs["input_ids"] = inputs["input_ids"].unsqueeze(0)
-    if inputs["grid_sizes"].shape[0] != 2 or len(inputs["modals"]) != 2:
+    if (
+        inputs["grid_sizes"].shape[0] != 2
+        or inputs["merge_sizes"].numel() != 2
+        or len(inputs["modals"]) != 2
+        or inputs["modals"] != ["image", "image"]
+    ):
         raise RuntimeError(
             f"Expected B-mode and CDFI grids in order, got grids={tuple(inputs['grid_sizes'].shape)} "
-            f"modals={inputs['modals']}"
+            f"merge_sizes={tuple(inputs['merge_sizes'].shape)} modals={inputs['modals']}"
         )
 
     with torch.inference_mode():
@@ -120,8 +135,8 @@ def generate_one(
     if hasattr(output_ids, "sequences"):
         output_ids = output_ids.sequences
 
-    # The Hulu-Med custom generate() path may initialize empty/dummy input_ids
-    # because it forwards multimodal inputs as inputs_embeds. Strip only a verified prefix.
+    # Hulu-Med's custom generate() may return only newly generated tokens because
+    # it forwards multimodal inputs as inputs_embeds. Strip only a verified prefix.
     input_ids = inputs["input_ids"]
     if (
         output_ids.ndim == 2
@@ -131,11 +146,7 @@ def generate_one(
         output_ids = output_ids[:, input_ids.shape[1] :]
 
     try:
-        decoded = processor.batch_decode(
-            output_ids,
-            skip_special_tokens=True,
-            use_think=False,
-        )
+        decoded = processor.batch_decode(output_ids, skip_special_tokens=True, use_think=False)
     except TypeError:
         decoded = processor.batch_decode(output_ids, skip_special_tokens=True)
     return str(decoded[0]).strip() if decoded else ""
@@ -212,11 +223,7 @@ def main() -> None:
 
     records = load_manifest_records(args.manifest)
     train_records, validation_records, test_records = load_fold_records(records, args.splits, args.fold)
-    split_map = {
-        "train": train_records,
-        "validation": validation_records,
-        "test": test_records,
-    }
+    split_map = {"train": train_records, "validation": validation_records, "test": test_records}
     eval_records = split_map[args.split]
     if args.limit:
         eval_records = eval_records[: args.limit]
@@ -271,6 +278,8 @@ def main() -> None:
     )
 
     predictions: list[dict[str, Any]] = []
+    classification_predictions: list[dict[str, Any]] = []
+    joint_predictions: list[dict[str, Any]] = []
     y_true: list[str] = []
     joint_pred: list[str] = []
     report_refs: list[str] = []
@@ -294,6 +303,13 @@ def main() -> None:
         report_prediction = str(parsed.get("ultrasound_report", "") or "").strip() if parsed else ""
         evidence_prediction = parsed.get("evidence_summary") if parsed else None
         evidence_reference = evidence_payload(record.get("slots", {}))
+        report_reference = str(record.get("report_text", ""))
+        report_score = rouge_l_char(report_reference, report_prediction)
+        evidence_reference_json = json.dumps(evidence_reference, ensure_ascii=False)
+        evidence_prediction_json = (
+            json.dumps(evidence_prediction, ensure_ascii=False)
+            if evidence_prediction is not None else ""
+        )
 
         row = {
             "case_id": str(record["case_id"]),
@@ -301,17 +317,45 @@ def main() -> None:
             "gland_code": str(record["gland_code"]),
             "true_label": str(record["subtype"]),
             "joint_prediction": joint_label,
+            "joint_predicted_label": joint_label,
             "joint_raw": joint_raw,
+            "raw_generation": joint_raw,
             "joint_json_parse_success": bool(parsed),
-            "report_reference": str(record.get("report_text", "")),
+            "json_parse_success": bool(parsed),
+            "report_reference": report_reference,
             "report_prediction": report_prediction,
+            "report_rouge_l_char": report_score,
             "evidence_reference": evidence_reference,
             "evidence_prediction": evidence_prediction,
+            "evidence_reference_json": evidence_reference_json,
+            "evidence_prediction_json": evidence_prediction_json,
         }
         predictions.append(row)
+        classification_predictions.append({
+            "case_id": row["case_id"],
+            "patient_id": row["patient_id"],
+            "gland_code": row["gland_code"],
+            "true_label": row["true_label"],
+            "predicted_label": joint_label,
+            "raw_generation": joint_raw,
+        })
+        joint_predictions.append({
+            "case_id": row["case_id"],
+            "patient_id": row["patient_id"],
+            "true_label": row["true_label"],
+            "joint_predicted_label": joint_label,
+            "report_reference": report_reference,
+            "report_prediction": report_prediction,
+            "report_rouge_l_char": report_score,
+            "evidence_reference_json": evidence_reference_json,
+            "evidence_prediction_json": evidence_prediction_json,
+            "raw_generation": joint_raw,
+            "json_parse_success": bool(parsed),
+        })
+
         y_true.append(row["true_label"])
         joint_pred.append(joint_label)
-        report_refs.append(row["report_reference"])
+        report_refs.append(report_reference)
         report_preds.append(report_prediction)
         evidence_refs.append(evidence_reference)
         evidence_preds.append(evidence_prediction)
@@ -331,24 +375,40 @@ def main() -> None:
     })
     structured_metrics = evidence_metrics(evidence_refs, evidence_preds)
     summary = {
-        "model_id": MODEL_ID,
         "run_id": args.run_id,
         "fold": args.fold,
-        "split": args.split,
-        "case_count": len(eval_records),
-        "classification_task": class_metrics,
-        "joint_generation": {
-            "joint_json_parse_count": json_parse_success,
-            "joint_json_parse_rate": json_parse_success / len(eval_records),
-            "joint_subtype_classification": class_metrics,
-            "report_text": text_metrics,
-            "evidence_summary": structured_metrics,
-        },
+        "evaluation_split": args.split,
+        "model_id": MODEL_ID,
+        "precision": "bfloat16",
+        "finetune_mode": "bf16_lora",
+        "adapter_path": str(adapter_path),
+        "classification": class_metrics,
+        "evaluation_protocol": "joint_only_v1",
+        "report_generation": text_metrics,
+        "evidence_summary": structured_metrics,
         "protocol": protocol,
     }
 
     _write_jsonl(output_dir / "predictions.jsonl", predictions)
+    pd.DataFrame(classification_predictions).to_csv(
+        output_dir / "classification_predictions.csv", index=False, encoding="utf-8-sig"
+    )
+    pd.DataFrame(joint_predictions).to_csv(
+        output_dir / "joint_predictions.csv", index=False, encoding="utf-8-sig"
+    )
+    pd.DataFrame(
+        class_metrics["confusion_matrix"],
+        index=[f"true_{label}" for label in class_metrics["labels"]],
+        columns=[f"pred_{label}" for label in class_metrics["labels"]],
+    ).to_csv(output_dir / "confusion_matrix.csv", encoding="utf-8-sig")
+    pd.DataFrame(class_metrics["classification_report"]).T.to_csv(
+        output_dir / "classification_report.csv", encoding="utf-8-sig"
+    )
     _write_confusion_csv(output_dir / "classification_confusion_matrix.csv", class_metrics)
+    write_json(output_dir / "classification_metrics.json", class_metrics)
+    write_json(output_dir / "report_metrics.json", text_metrics)
+    write_json(output_dir / "evidence_metrics.json", structured_metrics)
+    write_json(output_dir / "evaluation_summary.json", summary)
     write_json(output_dir / "summary.json", summary)
     write_json(
         output_dir / "status.json",
@@ -356,11 +416,16 @@ def main() -> None:
     )
     print(f"[Complete] Evaluation results saved to: {output_dir}", flush=True)
     print(json.dumps({
-        "classification_macro_f1": class_metrics["macro_f1"],
-        "classification_balanced_accuracy": class_metrics["balanced_accuracy"],
-        "joint_json_parse_rate": summary["joint_generation"]["joint_json_parse_rate"],
-        "report_char_rouge_l": text_metrics["char_rouge_l_mean"],
-        "evidence_micro_field_accuracy": structured_metrics["micro_field_accuracy"],
+        "classification": {
+            "accuracy": class_metrics["accuracy"],
+            "macro_f1": class_metrics["macro_f1"],
+            "balanced_accuracy": class_metrics["balanced_accuracy"],
+            "malignant_recall_sensitivity": class_metrics["malignancy_binary"]["malignant_recall_sensitivity"],
+            "specificity": class_metrics["malignancy_binary"]["specificity"],
+        },
+        "report_generation": text_metrics,
+        "evidence_summary": structured_metrics,
+        "saved_to": str(output_dir),
     }, ensure_ascii=False, indent=2))
 
 
