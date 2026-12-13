@@ -193,6 +193,9 @@ def main() -> None:
             "epochs": args.epochs, "learning_rate": args.learning_rate, "batch_size": args.batch_size,
             "gradient_accumulation_steps": args.gradient_accumulation_steps, "save_steps": args.save_steps,
             "max_length": args.max_length, "class_balanced_sampling": not args.no_class_balanced_sampling,
+            "weight_decay": 0.01, "warmup_steps": 0.05,
+            "optimizer": "adamw_torch", "lr_scheduler_type": "cosine",
+            "gradient_checkpointing": True, "bf16": True, "fp16": False,
             "best_checkpoint_metric": "eval_loss",
         },
         "data": {
