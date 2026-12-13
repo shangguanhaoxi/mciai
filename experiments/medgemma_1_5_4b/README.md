@@ -22,16 +22,18 @@ from google.colab import drive
 drive.mount("/content/drive")
 ~~~
 
-Accept the model conditions while logged in to Hugging Face. Create the MedGemma virtual environment first (Section 5), then authenticate using its CLI if needed:
+Accept the model conditions while logged in to Hugging Face. If you are not already authenticated, use the existing Colab CLI login:
 
 ~~~bash
-/content/venvs/medgemma_15_4b/bin/hf auth login
+hf auth login
 ~~~
+
+The authentication token is stored in the user's Hugging Face cache and can also be read by the MedGemma virtual environment.
 
 Download the complete official snapshot (not only the weight files):
 
 ~~~bash
-/content/venvs/medgemma_15_4b/bin/hf download google/medgemma-1.5-4b-it \
+hf download google/medgemma-1.5-4b-it \
   --local-dir /content/drive/MyDrive/data/MedGemma-1.5-4B
 ~~~
 
