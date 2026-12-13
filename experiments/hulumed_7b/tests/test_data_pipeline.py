@@ -83,7 +83,7 @@ def test_dataset_calls_official_hulumed_processor_and_collator(tmp_path):
 
     assert processor.last_call["return_labels"] is True
     assert processor.last_call["return_tensors"] == "pt"
-    assert processor.last_call["text"][-1]["role"] == "assistant"
+    assert processor.last_call["conversation"][-1]["role"] == "assistant"
     assert len(processor.last_call["images"]) == 2
     assert first["input_ids"].ndim == 1
     assert int((first["labels"] != -100).sum()) == 3
