@@ -19,8 +19,14 @@ from sklearn.metrics import accuracy_score, balanced_accuracy_score, classificat
 from transformers import AutoProcessor
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
+ECHO_DIR = Path(__file__).resolve().parent
 BASELINE_DIR = REPO_ROOT / "experiments" / "qwen35_baseline"
+# Keep this experiment directory first so its model_utils.py is not shadowed by Qwen3.5. 
+for _path in (str(ECHO_DIR), str(BASELINE_DIR)):
+    if _path in sys.path:
+        sys.path.remove(_path)
 sys.path.insert(0, str(BASELINE_DIR))
+sys.path.insert(0, str(ECHO_DIR))
 
 from data_pipeline import LABELS, LABEL_TO_ID, evidence_payload
 from dual_image_io import INPUT_PROTOCOL
