@@ -97,8 +97,8 @@ settings are not copied because they belong to its Qwen2.5-VL processor.
 
 The official Hulu-Med processor is called with:
 \`processor(conversation=..., images=[bmode, cdfi], return_labels=True)\`.
-Its assistant-only labels are used directly. The pipeline checks that exactly two image
-grids are returned and rejects any sample longer than 2048 tokens. It never silently
+Its assistant-only labels and image modality metadata are used directly. The pipeline checks
+that exactly two image grids are returned and rejects any sample longer than 2048 tokens. It never silently
 truncates a prompt, image tokens or Assistant target. If samples exceed 2048, inspect the
 processor's actual visual grid sizes and the task target before changing the shared
 comparison protocol.
