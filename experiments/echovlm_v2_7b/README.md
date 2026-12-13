@@ -28,6 +28,8 @@ The training CLI defaults match the current running Qwen3.5 command:
 
 The same baseline modules are imported for MultimodalSFTDataset, MultimodalCollator, prompt templates and dual_image_io.py. Thus B-mode NRRD + CDFI PNG + outpatient text + gland location use the same case records and input order. The Qwen2.5-VL processor is bounded to 64–256 units of 28×28 pixels so 224×224 images are not expanded to an unnecessarily large visual token grid.
 
+EchoVLM uses its own `transformers_compat.py` chat-template wrapper. It deliberately omits `enable_thinking=False`, which is a Qwen3/Qwen3.5 template flag and is not part of the EchoVLM Qwen2.5-VL model card's documented processor call. This also avoids the Transformers 5 warning about processor kwargs being passed through `**kwargs`. The shared Qwen3.5 `data_pipeline.py` remains unchanged.
+
 The current Qwen3.5 train.py selects the best checkpoint by validation eval_loss; this implementation deliberately uses the same criterion for comparability. The written VLM specification mentions validation Macro-F1 selection instead. If the project decides to switch to Macro-F1 checkpoint selection, change both model trainers together; do not compare runs that selected checkpoints by different metrics. The current baseline also passes warmup_steps=0.05 (not warmup_ratio=0.05); EchoVLM mirrors that exact argument. It should not be described as a 5% warmup ratio.
 
 The current baseline evidence evaluator does not mask 未提及 slots. EchoVLM's evaluator follows the VLM specification and masks them. Therefore compare classification and report metrics directly; for field-level evidence metrics, update/re-run the Qwen3.5 evaluator with the same masking rule before making a cross-model claim.
