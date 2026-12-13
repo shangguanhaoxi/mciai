@@ -2,9 +2,9 @@
 # Create an isolated MedGemma Python environment while reusing Colab's CUDA PyTorch.
 set -euo pipefail
 
-REPO_ROOT="$(cd "$(dirname "\${BASH_SOURCE[0]}")/../.." && pwd)"
-ENV_DIR="\${MEDGEMMA_ENV_DIR:-/content/venvs/medgemma_15_4b}"
-BASE_PYTHON="\${BASE_PYTHON:-python}"
+REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
+ENV_DIR="${MEDGEMMA_ENV_DIR:-/content/venvs/medgemma_15_4b}"
+BASE_PYTHON="${BASE_PYTHON:-python}"
 
 echo "[1/4] Checking the Colab base Python and CUDA PyTorch..."
 "$BASE_PYTHON" - <<'PY'
