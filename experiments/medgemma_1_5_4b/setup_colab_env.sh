@@ -26,11 +26,23 @@ PY
 
 echo "[2/4] Creating isolated venv at $ENV_DIR ..."
 mkdir -p "$(dirname "$ENV_DIR")"
-"$BASE_PYTHON" -m venv --system-site-packages "$ENV_DIR"
 
-echo "[3/4] Installing MedGemma dependencies inside the venv..."
-"$ENV_DIR/bin/python" -m pip install --upgrade pip
-"$ENV_DIR/bin/python" -m pip install \
+# Python 3.13 builds in some Colab images fail while bootstrapping ensurepip.
+# Create the venv without pip, then use the base interpreter's pip --python
+# option to bootstrap pip into the target environment.
+if [[ -x "$ENV_DIR/bin/python" ]] && "$ENV_DIR/bin/python" -c "import pip" >/dev/null 2>&1; then
+  echo "A working venv already exists; reusing it."
+else
+  if [[ -e "$ENV_DIR" ]]; then
+    echo "Removing incomplete venv from the previous failed setup."
+    rm -rf "$ENV_DIR"
+  fi
+  "$BASE_PYTHON" -m venv --system-site-packages --without-pip "$ENV_DIR"
+fi
+
+echo "[3/4] Bootstrapping pip and installing MedGemma dependencies..."
+"$BASE_PYTHON" -m pip --python "$ENV_DIR" install --upgrade pip
+"$BASE_PYTHON" -m pip --python "$ENV_DIR" install \
   -r "$REPO_ROOT/experiments/medgemma_1_5_4b/requirements-colab.txt"
 
 echo "[4/4] Verifying isolated packages and inherited CUDA PyTorch..."
