@@ -94,8 +94,11 @@ def main():
         for name, parameter in model.named_parameters()
         if parameter.requires_grad and parameter.grad is not None and ("lora_A" in name or "lora_B" in name)
     ]
-    if not lora_gradients or not any(torch.isfinite(grad).all() for grad in lora_gradients):
-        raise RuntimeError("LoRA backward pass did not produce finite gradients.")
+    if not lora_gradients or not any(
+        torch.isfinite(grad).all() and torch.count_nonzero(grad).item() > 0
+        for grad in lora_gradients
+    ):
+        raise RuntimeError("LoRA backward pass did not produce finite, non-zero gradients.")
     print(
         f"[Smoke] forward/backward OK; loss={float(outputs.loss.detach().cpu()):.6f}; "
         f"LoRA gradient tensors={len(lora_gradients)}",
