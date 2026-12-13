@@ -74,7 +74,9 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--split", choices=("train", "validation", "test"), default="test",
                         help="选择评估的数据划分；train 结果属于训练集拟合诊断，不代表泛化性能。")
     parser.add_argument("--seed", type=int, default=42)
-    parser.add_argument("--max-new-tokens-classify", type=int, default=16)
+    parser.add_argument("--workers", type=int, default=4)
+    parser.add_argument("--batch-size", type=int, default=8)
+    parser.add_argument("--tag", default="evaluation_joint_v1")
     parser.add_argument("--max-new-tokens-joint", type=int, default=512)
     parser.add_argument("--limit", type=int, default=0, help="仅评估前 N 个样本用于冒烟测试；0 表示全部。")
     parser.add_argument("--keep-drive-mounted", action="store_true")
@@ -176,7 +178,8 @@ def classification_metrics(records: list[dict[str, Any]], predictions: list[dict
         output_dict=True,
         zero_division=0,
     )
-    matrix = confusion_matrix(y_true, y_pred, labels=codes)
+    matrix_codes = codes + ["INVALID"]
+    matrix = confusion_matrix(y_true, y_pred, labels=matrix_codes)
     return {
         "case_count": len(y_true),
         "accuracy": float(accuracy_score(y_true, y_pred)),
@@ -184,7 +187,7 @@ def classification_metrics(records: list[dict[str, Any]], predictions: list[dict
         "weighted_f1": float(f1_score(y_true, y_pred, labels=codes, average="weighted", zero_division=0)),
         "balanced_accuracy": float(balanced_accuracy_score(y_true, y_pred)),
         "invalid_prediction_count": int(sum(x == "INVALID" for x in y_pred)),
-        "labels": codes,
+        "labels": matrix_codes,
         "classification_report": report,
         "confusion_matrix": matrix.tolist(),
     }
@@ -241,23 +244,48 @@ def main() -> None:
     model.config.use_cache = True
     model.eval()
 
-    # 任务一：对所选 split 的全部病例进行分类，报告质量标记不影响病理标签评估。
-    classification_predictions: list[dict[str, Any]] = []
-    for index, record in enumerate(eval_records, start=1):
-        raw = generate_one(model, processor, record, "classify", args.max_new_tokens_classify)
-        prediction = parse_label(raw)
-        classification_predictions.append({
-            "case_id": record["case_id"],
-            "patient_id": record["patient_id"],
-            "gland_code": record["gland_code"],
-            "true_label": record["subtype"],
-            "predicted_label": prediction,
-            "raw_generation": raw,
-        })
-        if index % 10 == 0 or index == len(eval_records):
-            print(f"[分类] {index}/{len(eval_records)}")
-
-    class_metrics = classification_metrics(eval_records, classification_predictions)
+    from joint_parallel import JointEngine, atomic_json, digest
+    import hashlib
+    if min(args.workers,args.batch_size,args.max_new_tokens_joint)<1 or args.limit<0:
+        raise ValueError("Invalid evaluation settings")
+    if not re.fullmatch(r"[A-Za-z0-9_-]+",args.tag):
+        raise ValueError("Invalid evaluation tag")
+    if not (adapter_path/"adapter_model.safetensors").is_file():
+        raise RuntimeError("Adapter weights not found")
+    evaluation_dir_name = args.tag if args.split=="test" else f"{args.tag}_{args.split}"
+    output = drive_run / evaluation_dir_name
+    protocol = dict(run_id=run_id,fold=args.fold,split=args.split,seed=args.seed,
+                    limit=args.limit,workers=args.workers,batch_size=args.batch_size,
+                    max_new_tokens=args.max_new_tokens_joint,mode=args.finetune_mode,
+                    adapter_sha=digest(adapter_path/"adapter_model.safetensors"),
+                    adapter_config_sha=digest(adapter_path/"adapter_config.json"),
+                    manifest_sha=digest(args.manifest),splits_sha=digest(args.splits),
+                    model_config_sha=digest(args.model_dir/"config.json"),
+                    code_sha={name:digest(Path(__file__).with_name(name)) for name in
+                              ("evaluate.py","joint_parallel.py","data_pipeline.py","dual_image_io.py","model_utils.py")},
+                    torch_version=str(torch.__version__),
+                    transformers_version=__import__("transformers").__version__,
+                    peft_version=__import__("peft").__version__)
+    protocol_path=output/"protocol.json"
+    if protocol_path.exists() and json.loads(protocol_path.read_text())!=protocol:
+        raise RuntimeError("Evaluation cache protocol mismatch; choose a new --tag")
+    atomic_json(protocol_path,protocol)
+    atomic_json(output/"status.json",{"status":"running"})
+    engine=JointEngine(model,processor,args.max_new_tokens_joint,args.workers,args.batch_size)
+    try:
+        parity_path=output/"batch_parity.json"
+        if parity_path.exists():
+            engine.batch_enabled=json.loads(parity_path.read_text())["enabled"]
+        else:
+            # Select validation cases only, with available subtype coverage.
+            selected=[next((r for r in validation_records if r["subtype"]==c["code"]),None) for c in LABELS]
+            selected=[r for r in selected if r is not None]
+            used={str(r["case_id"]) for r in selected}
+            selected.extend(r for r in validation_records if str(r["case_id"]) not in used)
+            engine.parity(selected[:args.batch_size],parity_path)
+        raw_outputs=engine.run(eval_records,output/"raw_cache")
+    finally:
+        engine.close()
 
     # 任务二：在所选 split 上评估联合报告和影像证据摘要，不使用历史质检标记筛选。
     report_records = list(eval_records)
@@ -266,24 +294,23 @@ def main() -> None:
     joint_predictions: list[dict[str, Any]] = []
     report_scores: list[float] = []
     evidence_correct: dict[str, int] = {}
-    evidence_total: dict[str, int] = {}
+    evidence_total = {key:len(report_records) for key in evidence_payload({})}
     evidence_exact = 0
     evidence_parsed = 0
 
-    for index, record in enumerate(report_records, start=1):
-        raw = generate_one(model, processor, record, "joint", args.max_new_tokens_joint)
+    for index, (record, raw) in enumerate(zip(report_records,raw_outputs), start=1):
         parsed = extract_json_object(raw) or {}
         predicted_report = str(parsed.get("ultrasound_report", "") or "").strip()
-        predicted_label = parse_label(str(parsed.get("tumor_subtype", "") or ""))
+        label = parsed.get("tumor_subtype")
+        predicted_label = label if isinstance(label,str) and label in LABEL_TO_ID else "INVALID"
         predicted_evidence = parsed.get("evidence_summary")
         true_evidence = evidence_payload(record["slots"])
 
         if isinstance(predicted_evidence, dict):
             evidence_parsed += 1
             for key, true_value in true_evidence.items():
-                evidence_total[key] = evidence_total.get(key, 0) + 1
                 pred_value = predicted_evidence.get(key)
-                if json.dumps(pred_value, ensure_ascii=False, sort_keys=True) == json.dumps(
+                if key in predicted_evidence and json.dumps(pred_value, ensure_ascii=False, sort_keys=True) == json.dumps(
                     true_value, ensure_ascii=False, sort_keys=True
                 ):
                     evidence_correct[key] = evidence_correct.get(key, 0) + 1
@@ -309,7 +336,12 @@ def main() -> None:
         if index % 10 == 0 or index == len(report_records):
             print(f"[联合输出] {index}/{len(report_records)}")
 
-    evaluation_dir_name = "evaluation" if args.split == "test" else f"evaluation_{args.split}"
+    classification_predictions = [{"case_id":r["case_id"],"patient_id":r["patient_id"],
+                                   "gland_code":r["gland_code"],"true_label":r["subtype"],
+                                   "predicted_label":j["joint_predicted_label"],"raw_generation":j["raw_generation"]}
+                                  for r,j in zip(report_records,joint_predictions)]
+    class_metrics=classification_metrics(report_records,classification_predictions)
+    class_metrics["prediction_source"]="joint_json.tumor_subtype"
     local_eval = local_run / evaluation_dir_name
     if local_eval.exists():
         shutil.rmtree(local_eval)
@@ -318,7 +350,7 @@ def main() -> None:
         local_eval / "classification_predictions.csv", index=False, encoding="utf-8-sig"
     )
 
-    codes = [x["code"] for x in LABELS]
+    codes = class_metrics["labels"]
     matrix = pd.DataFrame(
         class_metrics["confusion_matrix"],
         index=[f"true_{x}" for x in codes],
@@ -365,13 +397,19 @@ def main() -> None:
         **mode_metadata(args.finetune_mode),
         "adapter_path": str(adapter_path),
         "classification": class_metrics,
+        "evaluation_protocol": "joint_only_v1",
         "report_generation": report_metrics,
         "evidence_summary": evidence_metrics,
     }
     write_json(local_eval / "evaluation_summary.json", summary)
 
-    sync_directory_to_drive(local_eval, drive_run / evaluation_dir_name)
-    if args.split == "test":
+    # Copy only final metric files; preserve resumable raw cache and protocol.
+    for file in local_eval.iterdir():
+        tmp=output/(file.name+".tmp")
+        shutil.copyfile(file,tmp)
+        tmp.replace(output/file.name)
+    atomic_json(output/"status.json",{"status":"completed","case_count":len(report_records)})
+    if args.split == "test" and args.limit==0:
         finalize_run(
             local_run_dir=local_run,
             drive_run_dir=drive_run,
