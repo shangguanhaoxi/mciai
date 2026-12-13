@@ -126,6 +126,42 @@ class ClassBalancedTrainer(Trainer):
         return self.accelerator.prepare(dataloader)
 
 
+def _validate_against_experiment_config(args: argparse.Namespace) -> dict[str, Any]:
+    config_path = Path(__file__).resolve().parent / "config.json"
+    config = json.loads(config_path.read_text(encoding="utf-8"))
+    if config.get("model_id") != "ZJU-AI4H/Hulu-Med-7B":
+        raise RuntimeError("config.json model_id does not match Hulu-Med-7B.")
+    if config.get("precision") != "bfloat16" or config.get("quantization") is not None:
+        raise RuntimeError("config.json must specify non-quantized BF16.")
+    training = config["training"]
+    lora = config["lora"]
+    expected = {
+        "epochs": args.epochs,
+        "batch_size": args.batch_size,
+        "gradient_accumulation_steps": args.gradient_accumulation_steps,
+        "learning_rate": args.learning_rate,
+        "save_steps": args.save_steps,
+        "max_length": args.max_length,
+        "seed": args.seed,
+    }
+    config_values = {
+        "epochs": training["epochs"],
+        "batch_size": training["batch_size"],
+        "gradient_accumulation_steps": training["gradient_accumulation_steps"],
+        "learning_rate": training["learning_rate"],
+        "save_steps": training["save_steps"],
+        "max_length": training["max_length"],
+        "seed": training["seed"],
+    }
+    if expected != config_values:
+        raise RuntimeError(f"CLI training arguments differ from config.json: {expected} vs {config_values}")
+    if (args.lora_r, args.lora_alpha, args.lora_dropout) != (
+        lora["r"], lora["alpha"], lora["dropout"]
+    ):
+        raise RuntimeError("CLI LoRA settings differ from config.json.")
+    return config
+
+
 def _check_model_directory(model_dir: Path) -> None:
     required = [
         "config.json",
@@ -191,6 +227,7 @@ def _check_existing_run(drive_run: Path, expected_fingerprint: str) -> bool:
 
 def main() -> None:
     args = parse_args()
+    experiment_config = _validate_against_experiment_config(args)
     if args.fold not in range(5):
         raise ValueError("--fold must be in 0..4.")
     if args.batch_size != 1 or args.gradient_accumulation_steps != 8:
