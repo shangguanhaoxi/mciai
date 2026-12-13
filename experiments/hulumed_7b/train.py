@@ -12,7 +12,6 @@ import math
 import os
 import platform
 import re
-import sys
 from collections import Counter
 from pathlib import Path
 from typing import Any
@@ -26,8 +25,6 @@ from peft import LoraConfig, get_peft_model
 from torch.utils.data import DataLoader, WeightedRandomSampler
 from transformers import Trainer, TrainingArguments, set_seed
 
-REPO_ROOT = Path(__file__).resolve().parents[2]
-MODEL_DIR = Path(__file__).resolve().parent
 from drive_sync import (  # noqa: E402
     DriveSyncCallback,
     finalize_run,
