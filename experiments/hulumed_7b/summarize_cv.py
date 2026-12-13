@@ -45,6 +45,11 @@ def _read_jsonl(path: Path) -> list[dict[str, Any]]:
 
 def main():
     args = parse_args()
+    if not args.folds or any(fold not in range(5) for fold in args.folds):
+        raise ValueError("--folds must contain one or more values in 0..4.")
+    if len(set(args.folds)) != len(args.folds):
+        raise ValueError("--folds contains duplicates.")
+
     require_drive_mount(args.drive_experiment_root)
     all_rows: list[dict[str, Any]] = []
     fold_summaries: dict[str, Any] = {}
@@ -71,6 +76,7 @@ def main():
                     "The folds do not form a non-overlapping OOF partition."
                 )
             seen_case_ids.add(case_id)
+
             patient_id = str(row["patient_id"])
             previous_fold = patient_to_fold.get(patient_id)
             if previous_fold is not None and previous_fold != fold:
@@ -81,6 +87,7 @@ def main():
             patient_to_fold[patient_id] = fold
             row["test_fold"] = fold
             all_rows.append(row)
+
         fold_summaries[str(fold)] = json.loads(summary_path.read_text(encoding="utf-8"))
 
     if len(all_rows) != len(seen_case_ids):
@@ -97,36 +104,33 @@ def main():
     report_preds = [row["report_prediction"] for row in all_rows]
     evidence_refs = [row["evidence_reference"] for row in all_rows]
     evidence_preds = [row["evidence_prediction"] for row in all_rows]
+    json_parse_count = sum(bool(row["joint_json_parse_success"]) for row in all_rows)
+
+    classification = classification_metrics(y_true, joint_pred)
+    classification["prediction_source"] = "joint_json.tumor_subtype"
+    report_generation = report_metrics(report_refs, report_preds)
+    report_generation.update({
+        "joint_json_parse_count": json_parse_count,
+        "joint_json_parse_rate": json_parse_count / len(all_rows) if all_rows else None,
+        "joint_label_accuracy": classification["accuracy"],
+        "split": "test_oof",
+    })
+    evidence = evidence_metrics(evidence_refs, evidence_preds)
 
     summary = {
         "model_id": "ZJU-AI4H/Hulu-Med-7B",
         "run_id_prefix": args.run_id_prefix,
         "seed": args.seed,
         "folds": args.folds,
+        "evaluation_split": "test_oof",
+        "precision": "bfloat16",
+        "finetune_mode": "bf16_lora",
+        "evaluation_protocol": "joint_only_v1",
         "unique_oof_case_count": len(all_rows),
         "is_complete_392_case_oof": len(all_rows) == 392,
-        "classification_task": {
-            **classification_metrics(y_true, joint_pred),
-            "prediction_source": "joint_json.tumor_subtype",
-        },
-        "joint_generation": {
-            "joint_subtype_classification": classification_metrics(y_true, joint_pred),
-            "report_text": {
-                **report_metrics(report_refs, report_preds),
-                "joint_json_parse_count": sum(bool(row["joint_json_parse_success"]) for row in all_rows),
-                "joint_json_parse_rate": (
-                    sum(bool(row["joint_json_parse_success"]) for row in all_rows) / len(all_rows)
-                    if all_rows else None
-                ),
-                "joint_label_accuracy": classification_metrics(y_true, joint_pred)["accuracy"],
-                "split": "test_oof",
-            },
-            "evidence_summary": evidence_metrics(evidence_refs, evidence_preds),
-            "joint_json_parse_rate": (
-                sum(bool(row["joint_json_parse_success"]) for row in all_rows) / len(all_rows)
-                if all_rows else None
-            ),
-        },
+        "classification": classification,
+        "report_generation": report_generation,
+        "evidence_summary": evidence,
         "fold_summaries": fold_summaries,
     }
 
@@ -136,14 +140,20 @@ def main():
     with predictions_path.open("w", encoding="utf-8") as handle:
         for row in all_rows:
             handle.write(json.dumps(row, ensure_ascii=False, default=str) + "\n")
+    write_json(output_base / "classification_metrics.json", classification)
+    write_json(output_base / "report_metrics.json", report_generation)
+    write_json(output_base / "evidence_metrics.json", evidence)
     write_json(output_base / "oof_summary.json", summary)
+
     print(json.dumps({
         "unique_oof_case_count": len(all_rows),
-        "classification_macro_f1": summary["classification_task"]["macro_f1"],
-        "classification_balanced_accuracy": summary["classification_task"]["balanced_accuracy"],
-        "joint_json_parse_rate": summary["joint_generation"]["joint_json_parse_rate"],
-        "report_char_rouge_l": summary["joint_generation"]["report_text"]["char_rouge_l_mean"],
-        "evidence_micro_field_accuracy": summary["joint_generation"]["evidence_summary"]["micro_field_accuracy"],
+        "classification_macro_f1": classification["macro_f1"],
+        "classification_accuracy": classification["accuracy"],
+        "classification_balanced_accuracy": classification["balanced_accuracy"],
+        "joint_json_parse_rate": report_generation["joint_json_parse_rate"],
+        "report_char_rouge_l": report_generation["char_rouge_l_mean"],
+        "evidence_exact_match_rate": evidence["exact_match_rate"],
+        "evidence_micro_field_accuracy": evidence["micro_field_accuracy"],
         "summary_path": str(output_base / "oof_summary.json"),
     }, ensure_ascii=False, indent=2))
 
