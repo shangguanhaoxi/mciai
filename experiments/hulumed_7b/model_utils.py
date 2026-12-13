@@ -153,6 +153,13 @@ def assert_lora_scope(model: nn.Module) -> dict[str, int]:
         raise RuntimeError(f"Vision/projector/lm_head parameters are trainable: {forbidden_trainable[:20]}")
 
     # PEFT wraps the custom model; inspect the unwrapped Hulu-Med base model.
+    lora_layers = [
+        name for name, module in model.named_modules()
+        if hasattr(module, "lora_A") and hasattr(module, "lora_B")
+    ]
+    if not lora_layers:
+        raise RuntimeError("No PEFT LoRA layers were injected into the model.")
+
     base_model = model.get_base_model() if hasattr(model, "get_base_model") else model
     vision = base_model.get_model().get_vision_encoder()
     projector = base_model.get_model().get_mm_projector()
@@ -162,6 +169,7 @@ def assert_lora_scope(model: nn.Module) -> dict[str, int]:
         raise RuntimeError("Hulu-Med multimodal projector must remain frozen.")
 
     return {
+        "lora_layer_count": len(lora_layers),
         "trainable_parameter_tensors": len(trainable),
         "trainable_parameter_count": sum(
             parameter.numel() for parameter in model.parameters() if parameter.requires_grad
