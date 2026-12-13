@@ -68,6 +68,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--gradient-accumulation-steps", type=int, default=8)
     parser.add_argument("--save-steps", type=int, default=25)
     parser.add_argument("--max-length", type=int, default=2048)
+    parser.add_argument("--audit-all-images", action="store_true", help="Decode all manifest images before training; default checks one train and one validation case, with strict checks on all images when actually used.")
     parser.add_argument("--lora-r", type=int, default=16)
     parser.add_argument("--lora-alpha", type=int, default=32)
     parser.add_argument("--lora-dropout", type=float, default=0.1)
@@ -192,13 +193,15 @@ def main() -> None:
     from dual_image_io import audit_images, INPUT_PROTOCOL
     if "dual_image" not in run_id:
         raise ValueError("Use a new run-id containing dual_image; do not reuse old checkpoints")
-    audit_images(records)
     train_records, val_records, test_records = load_fold_records(records, args.splits, args.fold)
     if args.max_train_examples > 0:
         train_records = train_records[: args.max_train_examples]
         val_records = val_records[: max(1, min(len(val_records), args.max_train_examples // 4 or 1))]
     if not train_records or not val_records:
         raise RuntimeError("训练集或验证集为空。")
+    audit_records = records if args.audit_all_images else [train_records[0], val_records[0]]
+    print(f"[预检] {len(audit_records)} cases; remaining images validated on access.", flush=True)
+    audit_images(audit_records)
 
     print(
         f"[数据] fold={args.fold} train_cases={len(train_records)} "
