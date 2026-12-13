@@ -38,5 +38,8 @@ jobs:
             "scikit-learn>=1.5,<2.0" \
             "pytest>=8.0"
 
+      - name: Compile all Hulu-Med Python files
+        run: python -m compileall -q experiments/hulumed_7b
+
       - name: Run Hulu-Med unit tests
         run: python -m pytest -q experiments/hulumed_7b/tests
