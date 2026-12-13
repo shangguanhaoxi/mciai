@@ -49,6 +49,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--split", choices=("train", "validation", "test"), default="test")
     parser.add_argument("--tag", default="test_v1")
     parser.add_argument("--max-new-tokens-joint", type=int, default=512)
+    parser.add_argument("--max-length", type=int, default=2048)
     parser.add_argument("--limit", type=int, default=0)
     return parser.parse_args()
 
@@ -73,6 +74,7 @@ def generate_one(
     record: dict[str, Any],
     task: str,
     max_new_tokens: int,
+    max_length: int = 2048,
 ) -> str:
     bmode, cdfi = load_case_images(record)
     conversation = make_conversation(record, task, include_assistant=False)
@@ -84,6 +86,13 @@ def generate_one(
     )
     if "modals" not in encoded:
         encoded["modals"] = ["image"] * int(encoded["grid_sizes"].shape[0])
+    input_ids_for_length_check = encoded["input_ids"]
+    if int(input_ids_for_length_check.shape[-1]) > max_length:
+        raise RuntimeError(
+            f"Evaluation prompt exceeds max_length={max_length}: "
+            f"case={record['case_id']} task={task} tokens={input_ids_for_length_check.shape[-1]}. "
+            "No silent truncation is allowed."
+        )
     required = {"input_ids", "pixel_values", "grid_sizes", "merge_sizes", "modals"}
     missing = required - set(encoded.keys())
     if missing:
@@ -154,8 +163,8 @@ def main() -> None:
     require_bf16_cuda()
     if args.fold not in range(5) or args.limit < 0:
         raise ValueError("Invalid fold or limit.")
-    if args.max_new_tokens_joint < 1:
-        raise ValueError("max-new-tokens-joint must be positive.")
+    if args.max_new_tokens_joint < 1 or args.max_length != 2048:
+        raise ValueError("Use max_new_tokens_joint>=1 and the fixed comparison max_length=2048.")
     if not re.fullmatch(r"[A-Za-z0-9_-]+", args.run_id):
         raise ValueError("run-id must contain only letters, numbers, '_' or '-'.")
     if not re.fullmatch(r"[A-Za-z0-9_-]+", args.tag):
@@ -231,6 +240,7 @@ def main() -> None:
         "seed": args.seed,
         "limit": args.limit,
         "max_new_tokens_joint": args.max_new_tokens_joint,
+        "max_length": args.max_length,
         "manifest_sha256": sha256_file(args.manifest),
         "splits_sha256": sha256_file(args.splits),
         "adapter_path": str(adapter_path),
@@ -271,7 +281,7 @@ def main() -> None:
 
     for index, record in enumerate(eval_records, start=1):
         joint_raw = generate_one(
-            model, processor, record, "joint", args.max_new_tokens_joint
+            model, processor, record, "joint", args.max_new_tokens_joint, args.max_length
         )
         parsed = extract_json_object(joint_raw)
         json_parse_success += int(bool(parsed))
