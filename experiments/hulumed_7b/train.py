@@ -31,7 +31,6 @@ from drive_sync import (  # noqa: E402
     require_drive_mount,
     restore_latest_checkpoint,
     save_final_artifacts,
-    sync_directory_to_drive,
     sync_file_to_drive,
     write_json,
 )
@@ -220,7 +219,7 @@ def _check_existing_run(drive_run: Path, expected_fingerprint: str) -> bool:
 
 def main() -> None:
     args = parse_args()
-    experiment_config = _validate_against_experiment_config(args)
+    _validate_against_experiment_config(args)
     if args.fold not in range(5):
         raise ValueError("--fold must be in 0..4.")
     if args.batch_size != 1 or args.gradient_accumulation_steps != 8:
