@@ -42,7 +42,13 @@ fi
 
 echo "[3/4] Bootstrapping pip and installing MedGemma dependencies..."
 "$BASE_PYTHON" -m pip --python "$ENV_DIR" install --upgrade pip
+# Install the experiment's direct dependencies into the venv itself.
+# --no-deps is intentional: the venv inherits the already-tested CUDA torch
+# and common runtime libraries from Colab, avoiding a second torch/CUDA install.
+# --ignore-installed ensures packages visible in system-site-packages are still
+# installed locally in this venv instead of silently reused from Qwen's base env.
 "$BASE_PYTHON" -m pip --python "$ENV_DIR" install \
+  --ignore-installed --no-deps \
   -r "$REPO_ROOT/experiments/medgemma_1_5_4b/requirements-colab.txt"
 
 echo "[4/4] Verifying isolated packages and inherited CUDA PyTorch..."
@@ -57,6 +63,19 @@ import numpy
 import pandas
 import nrrd
 from PIL import Image
+from pathlib import Path
+
+env_dir = Path(sys.prefix).resolve()
+for package in (transformers, peft, accelerate, huggingface_hub):
+    package_path = Path(package.__file__).resolve()
+    print(package.__name__, "loaded from:", package_path)
+    assert env_dir in package_path.parents, (
+        f"{package.__name__} was not installed inside the MedGemma venv: {package_path}"
+    )
+print("torch loaded from:", Path(torch.__file__).resolve())
+assert env_dir not in Path(torch.__file__).resolve().parents, (
+    "Expected to reuse Colab's base CUDA PyTorch rather than install a second torch."
+)
 
 print("Python:", sys.executable)
 print("Python version:", sys.version.split()[0])
@@ -74,6 +93,7 @@ assert torch.cuda.is_available(), "CUDA is not available."
 assert torch.cuda.is_bf16_supported(), "BF16 is not supported by this GPU."
 assert transformers.__version__ == "5.27.0", transformers.__version__
 assert peft.__version__ == "0.22.0", peft.__version__
+assert tuple(int(x) for x in huggingface_hub.__version__.split(".")[:2]) >= (2, 4)
 print("MEDGEMMA_VENV_SETUP_OK")
 PY
 
