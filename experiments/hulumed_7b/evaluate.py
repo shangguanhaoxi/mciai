@@ -18,9 +18,6 @@ from peft import PeftModel
 from transformers import set_seed
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
-BASELINE_DIR = REPO_ROOT / "experiments" / "qwen35_baseline"
-sys.path.insert(0, str(BASELINE_DIR))
-
 from drive_sync import require_drive_mount, write_json  # noqa: E402
 from data_access import load_fold_records, load_manifest_records, sha256_file  # noqa: E402
 from data_pipeline import evidence_payload, make_conversation  # noqa: E402
