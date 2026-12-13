@@ -164,7 +164,7 @@ class HuluMedSFTDataset(Dataset):
 
         # Official Hulu-Med API: conversation + ordered images + return_labels=True.
         encoded = self.processor(
-            text=conversation,
+            conversation=conversation,
             images=[bmode, cdfi],
             return_labels=True,
             return_tensors="pt",
