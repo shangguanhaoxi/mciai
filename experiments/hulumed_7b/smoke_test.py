@@ -74,36 +74,39 @@ def main():
 
     dataset = HuluMedSFTDataset([record], processor, args.max_length, include_joint=True)
     collator = HuluMedCollator(processor)
-    batch = collator([dataset[0]])
-    batch = {
-        key: value.to("cuda") if torch.is_tensor(value) else value
-        for key, value in batch.items()
-    }
-    if batch["pixel_values"].dtype != torch.bfloat16:
-        raise AssertionError("pixel_values must be BF16.")
-    if batch["grid_sizes"].shape != (2, 3) or batch["modals"] != ["image", "image"]:
-        raise AssertionError("Expected two visual inputs in B-mode/CDFI order.")
-
     model.train()
-    outputs = model(**batch)
-    if outputs.loss is None or not torch.isfinite(outputs.loss):
-        raise RuntimeError(f"Non-finite or missing training loss: {outputs.loss}")
-    outputs.loss.backward()
-    lora_gradients = [
-        parameter.grad
-        for name, parameter in model.named_parameters()
-        if parameter.requires_grad and parameter.grad is not None and ("lora_A" in name or "lora_B" in name)
-    ]
-    if not lora_gradients or not any(
-        torch.isfinite(grad).all() and torch.count_nonzero(grad).item() > 0
-        for grad in lora_gradients
-    ):
-        raise RuntimeError("LoRA backward pass did not produce finite, non-zero gradients.")
-    print(
-        f"[Smoke] forward/backward OK; loss={float(outputs.loss.detach().cpu()):.6f}; "
-        f"LoRA gradient tensors={len(lora_gradients)}",
-        flush=True,
-    )
+    for task_index, task_name in ((0, "classification"), (1, "joint_generation")):
+        batch = collator([dataset[task_index]])
+        batch = {
+            key: value.to("cuda") if torch.is_tensor(value) else value
+            for key, value in batch.items()
+        }
+        if batch["pixel_values"].dtype != torch.bfloat16:
+            raise AssertionError("pixel_values must be BF16.")
+        if batch["grid_sizes"].shape != (2, 3) or batch["modals"] != ["image", "image"]:
+            raise AssertionError("Expected two visual inputs in B-mode/CDFI order.")
+
+        outputs = model(**batch)
+        if outputs.loss is None or not torch.isfinite(outputs.loss):
+            raise RuntimeError(f"Non-finite or missing {task_name} training loss: {outputs.loss}")
+        outputs.loss.backward()
+        lora_gradients = [
+            parameter.grad
+            for name, parameter in model.named_parameters()
+            if parameter.requires_grad and parameter.grad is not None and ("lora_A" in name or "lora_B" in name)
+        ]
+        if not lora_gradients or not any(
+            torch.isfinite(grad).all() and torch.count_nonzero(grad).item() > 0
+            for grad in lora_gradients
+        ):
+            raise RuntimeError(f"{task_name} backward pass did not produce finite, non-zero LoRA gradients.")
+        print(
+            f"[Smoke] {task_name} forward/backward OK; "
+            f"loss={float(outputs.loss.detach().cpu()):.6f}; "
+            f"LoRA gradient tensors={len(lora_gradients)}",
+            flush=True,
+        )
+        model.zero_grad(set_to_none=True)
 
     model.eval()
     bmode, cdfi = load_case_images(record)
