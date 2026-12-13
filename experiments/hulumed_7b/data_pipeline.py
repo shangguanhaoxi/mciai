@@ -164,7 +164,7 @@ class HuluMedSFTDataset(Dataset):
 
         # Official Hulu-Med API: conversation + ordered images + return_labels=True.
         encoded = self.processor(
-            conversation=conversation,
+            text=conversation,
             images=[bmode, cdfi],
             return_labels=True,
             return_tensors="pt",
@@ -192,14 +192,16 @@ class HuluMedSFTDataset(Dataset):
                 f"Processor produced no supervised Assistant tokens for case={record['case_id']} task={task}."
             )
 
-        required_visual = {"pixel_values", "grid_sizes", "merge_sizes", "modals"}
+        required_visual = {"pixel_values", "grid_sizes", "merge_sizes"}
         missing_visual = required_visual - set(encoded.keys())
         if missing_visual:
             raise RuntimeError(f"HulumedProcessor omitted multimodal fields: {sorted(missing_visual)}")
 
         grid_sizes = torch.as_tensor(encoded["grid_sizes"], dtype=torch.long)
         merge_sizes = torch.as_tensor(encoded["merge_sizes"], dtype=torch.long).reshape(-1)
-        modals = list(encoded["modals"])
+        # The official GitHub Processor currently returns pixel_values/grid_sizes/merge_sizes;
+        # the model forward also requires the modality labels, which are unambiguously images here.
+        modals = list(encoded.get("modals", ["image"] * int(grid_sizes.shape[0])))
         if grid_sizes.ndim != 2 or grid_sizes.shape[1] != 3:
             raise RuntimeError(f"Unexpected grid_sizes shape: {tuple(grid_sizes.shape)}")
         if grid_sizes.shape[0] != 2 or merge_sizes.numel() != 2 or len(modals) != 2:
