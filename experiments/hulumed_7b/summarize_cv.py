@@ -12,9 +12,6 @@ from typing import Any
 
 EXPERIMENT_DIR = Path(__file__).resolve().parent
 REPO_ROOT = EXPERIMENT_DIR.parents[1]
-BASELINE_DIR = REPO_ROOT / "experiments" / "qwen35_baseline"
-sys.path.insert(0, str(BASELINE_DIR))
-
 from drive_sync import require_drive_mount, write_json  # noqa: E402
 from metrics import classification_metrics, evidence_metrics, report_metrics  # noqa: E402
 
