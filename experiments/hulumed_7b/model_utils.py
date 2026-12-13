@@ -152,8 +152,10 @@ def assert_lora_scope(model: nn.Module) -> dict[str, int]:
     if forbidden_trainable:
         raise RuntimeError(f"Vision/projector/lm_head parameters are trainable: {forbidden_trainable[:20]}")
 
-    vision = model.get_model().get_vision_encoder()
-    projector = model.get_model().get_mm_projector()
+    # PEFT wraps the custom model; inspect the unwrapped Hulu-Med base model.
+    base_model = model.get_base_model() if hasattr(model, "get_base_model") else model
+    vision = base_model.get_model().get_vision_encoder()
+    projector = base_model.get_model().get_mm_projector()
     if any(parameter.requires_grad for parameter in vision.parameters()):
         raise RuntimeError("Hulu-Med vision encoder must remain frozen.")
     if any(parameter.requires_grad for parameter in projector.parameters()):
