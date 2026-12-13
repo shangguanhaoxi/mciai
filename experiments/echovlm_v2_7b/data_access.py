@@ -25,8 +25,13 @@ def load_manifest_records(path: Path) -> list[dict[str, Any]]:
         record["slots"] = json.loads(record.pop("slots_json"))
         record["subtype"] = str(record["subtype"]).strip()
         record["label_id"] = int(record["label_id"])
-        if record["subtype"] not in {"ACC", "BCA", "MEC", "PA", "Warthin"}:
+        label_to_id = {"ACC": 0, "BCA": 1, "MEC": 2, "PA": 3, "Warthin": 4}
+        if record["subtype"] not in label_to_id:
             raise ValueError(f"Unknown subtype in case {record['case_id']}: {record['subtype']}")
+        if record["label_id"] != label_to_id[record["subtype"]]:
+            raise ValueError(f"Subtype/label_id mismatch in case {record['case_id']}")
+    if len({str(record["case_id"]) for record in records}) != len(records):
+        raise ValueError("Manifest contains duplicate case_id values.")
     return records
 
 
