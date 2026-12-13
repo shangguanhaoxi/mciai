@@ -1,0 +1,60 @@
+{
+  "model_id": "ZJU-AI4H/Hulu-Med-7B",
+  "model_family": "hulumed_qwen2",
+  "upstream_repository": "https://github.com/ZJUI-AI4H/Hulu-Med",
+  "precision": "bfloat16",
+  "quantization": null,
+  "input_protocol": "dual_bmode_cdfi_clinical_v1",
+  "processor": {
+    "class": "HulumedProcessor",
+    "image_processor": "HulumedImageProcessor",
+    "patch_size": 14,
+    "min_tokens": 16,
+    "max_tokens": 16384,
+    "image_merge_size": 1,
+    "image_order": ["B-mode", "CDFI"],
+    "note": "Use the official Hulu-Med processor defaults; do not copy EchoVLM min_pixels/max_pixels."
+  },
+  "lora": {
+    "r": 64,
+    "alpha": 128,
+    "dropout": 0.1,
+    "bias": "none",
+    "target_scope": "all torch.nn.Linear modules under model.get_model().layers (Qwen2 decoder only)",
+    "excluded": ["vision_encoder", "mm_projector", "lm_head"]
+  },
+  "training": {
+    "epochs": 3,
+    "batch_size": 1,
+    "gradient_accumulation_steps": 8,
+    "learning_rate": 0.0001,
+    "weight_decay": 0.01,
+    "warmup_steps": 0.05,
+    "optimizer": "adamw_torch",
+    "scheduler": "cosine",
+    "save_steps": 25,
+    "eval_steps": 25,
+    "max_length": 2048,
+    "gradient_checkpointing": true,
+    "gradient_checkpointing_use_reentrant": false,
+    "max_grad_norm": 1.0,
+    "logging_steps": 10,
+    "save_total_limit": 2,
+    "best_checkpoint_metric": "eval_loss",
+    "seed": 42,
+    "data_seed": 42
+  },
+  "data": {
+    "expected_case_count": 392,
+    "cross_validation_folds": 5,
+    "split_unit": "patient_id",
+    "labels": ["ACC", "BCA", "MEC", "PA", "Warthin"],
+    "tasks_per_case": ["classify", "joint"],
+    "class_balanced_sampling": "inverse_sqrt_class_frequency"
+  },
+  "hardware": {
+    "bf16_required": true,
+    "quantized_training": false,
+    "attention_implementation": "sdpa"
+  }
+}
