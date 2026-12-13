@@ -1,0 +1,29 @@
+# Keep the CUDA-enabled PyTorch installed by Colab; do not reinstall torch here.
+# Hulu-Med's official custom model code declares Transformers 4.51.2.
+transformers==4.51.2
+accelerate==1.7.0
+peft>=0.15.2,<0.19
+safetensors>=0.5.3
+huggingface_hub>=0.30.0,<1.0
+tokenizers>=0.21,<0.22
+
+# Data and evaluation
+numpy>=1.26,<2.0
+pandas>=2.2,<3.0
+Pillow>=10.0
+pynrrd>=1.0,<2
+scikit-learn>=1.5,<2.0
+
+# Hulu-Med custom processor imports these even when only 2D images are used.
+opencv-python-headless>=4.8
+imageio>=2.34
+imageio-ffmpeg>=0.4
+ffmpeg-python>=0.2
+decord>=0.6
+nibabel>=5.0
+timm>=1.0
+einops>=0.6
+einops-exts>=0.0.4
+sentencepiece>=0.1.99
+
+pytest>=8.0
