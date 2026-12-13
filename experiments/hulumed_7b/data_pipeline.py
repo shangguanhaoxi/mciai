@@ -91,7 +91,6 @@ def make_conversation(
         raise ValueError(f"Unknown task: {task}")
 
     user_content = [
-        {"type": "text", "text": "门诊初诊信息和图像输入如下。"},
         {"type": "text", "text": "图像1：二维灰阶超声（B-mode）。"},
         {"type": "image"},
         {"type": "text", "text": "图像2：彩色多普勒血流成像（CDFI）。"},
