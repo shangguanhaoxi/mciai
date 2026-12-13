@@ -1,0 +1,2 @@
+# Keep the already-tested Colab CUDA PyTorch; inherit the baseline dependencies.
+-r ../qwen35_baseline/requirements-colab.txt
