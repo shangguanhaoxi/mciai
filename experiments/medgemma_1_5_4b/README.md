@@ -125,7 +125,7 @@ bash experiments/medgemma_1_5_4b/setup_colab_env.sh
 Use the venv interpreter for every MedGemma command:
 
 ~~~bash
-/content/venvs/medgemma_15_4b/bin/python -m pytest -q experiments/medgemma_1_5_4b/tests
+/content/venvs/medgemma_15_4b/bin//content/venvs/medgemma_15_4b/bin/python -m pytest -q experiments/medgemma_1_5_4b/tests
 ~~~
 
 ## 6. Preflight, unit tests and real-model smoke test
@@ -133,7 +133,7 @@ Use the venv interpreter for every MedGemma command:
 ### 6.1 Preflight all files and paired images
 
 ~~~bash
-python experiments/medgemma_1_5_4b/preflight.py \
+/content/venvs/medgemma_15_4b/bin/python experiments/medgemma_1_5_4b/preflight.py \
   --model-dir /content/drive/MyDrive/data/MedGemma-1.5-4B \
   --manifest /content/mciai_dataset/manifest.csv \
   --splits /content/mciai_dataset/splits.json \
@@ -146,7 +146,7 @@ Without `--audit-all-images`, preflight checks one case from each split. Trainin
 ### 6.2 CPU/unit tests
 
 ~~~bash
-python -m pytest -q experiments/medgemma_1_5_4b/tests
+/content/venvs/medgemma_15_4b/bin/python -m pytest -q experiments/medgemma_1_5_4b/tests
 ~~~
 
 Tests cover the frozen EchoVLM hyperparameters, native MedGemma processor configuration, 2D NRRD handling, image pairing, two-image conversation order, prompt-only label masking, no-silent-truncation behavior, LoRA target scope and evaluation metrics.
@@ -156,7 +156,7 @@ Tests cover the frozen EchoVLM hyperparameters, native MedGemma processor config
 Run this before the full training job:
 
 ~~~bash
-python experiments/medgemma_1_5_4b/smoke_test.py \
+/content/venvs/medgemma_15_4b/bin/python experiments/medgemma_1_5_4b/smoke_test.py \
   --model-dir /content/drive/MyDrive/data/MedGemma-1.5-4B \
   --manifest /content/mciai_dataset/manifest.csv \
   --splits /content/mciai_dataset/splits.json \
@@ -171,7 +171,7 @@ This requires a BF16-capable CUDA GPU and the downloaded model. It loads the rea
 ### Train
 
 ~~~bash
-python -u experiments/medgemma_1_5_4b/train.py \
+/content/venvs/medgemma_15_4b/bin/python -u experiments/medgemma_1_5_4b/train.py \
   --model-dir /content/drive/MyDrive/data/MedGemma-1.5-4B \
   --manifest /content/mciai_dataset/manifest.csv \
   --splits /content/mciai_dataset/splits.json \
@@ -187,7 +187,7 @@ The trainer saves resumable checkpoints to Drive every 25 steps, selects the bes
 Only evaluate after the training status marker is `training_completed`:
 
 ~~~bash
-python -u experiments/medgemma_1_5_4b/evaluate.py \
+/content/venvs/medgemma_15_4b/bin/python -u experiments/medgemma_1_5_4b/evaluate.py \
   --model-dir /content/drive/MyDrive/data/MedGemma-1.5-4B \
   --manifest /content/mciai_dataset/manifest.csv \
   --splits /content/mciai_dataset/splits.json \
