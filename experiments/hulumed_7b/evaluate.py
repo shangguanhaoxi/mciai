@@ -173,6 +173,12 @@ def main() -> None:
     if not run_config_path.is_file():
         raise FileNotFoundError(f"Training metadata not found: {run_config_path}")
     run_config = json.loads(run_config_path.read_text(encoding="utf-8"))
+    run_status_path = drive_run / "_RUN_STATUS.json"
+    if not run_status_path.is_file():
+        raise RuntimeError("Training run has no final status marker; do not evaluate an incomplete run.")
+    run_status = json.loads(run_status_path.read_text(encoding="utf-8")).get("status")
+    if run_status != "training_completed":
+        raise RuntimeError(f"Training run is not complete (status={run_status!r}).")
 
     if run_config.get("model_id") != MODEL_ID or run_config.get("input_protocol") != INPUT_PROTOCOL:
         raise RuntimeError("Saved run metadata does not match Hulu-Med-7B and the MCIAI dual-image protocol.")
@@ -186,13 +192,18 @@ def main() -> None:
         raise RuntimeError("splits.json hash differs from the training run; refusing an invalid comparison.")
     if not args.model_dir.is_dir():
         raise FileNotFoundError(f"Hulu-Med base model directory not found: {args.model_dir}")
+    if sha256_file(args.model_dir / "config.json") != run_config.get("model_config_sha256"):
+        raise RuntimeError("Base model config differs from the training run.")
+    if sha256_file(args.model_dir / "model.safetensors.index.json") != run_config.get("model_index_sha256"):
+        raise RuntimeError("Base model weight index differs from the training run.")
 
     adapter_path = args.adapter_path or (drive_run / "final_adapter")
-    if not adapter_path.is_dir() or not (
-        (adapter_path / "adapter_model.safetensors").is_file()
-        or (adapter_path / "adapter_model.bin").is_file()
-    ):
+    adapter_file = adapter_path / "adapter_model.safetensors"
+    if not adapter_file.is_file():
+        adapter_file = adapter_path / "adapter_model.bin"
+    if not adapter_path.is_dir() or not adapter_file.is_file():
         raise FileNotFoundError(f"LoRA Adapter is missing or incomplete: {adapter_path}")
+    adapter_sha256 = sha256_file(adapter_file)
 
     records = load_manifest_records(args.manifest)
     train_records, validation_records, test_records = load_fold_records(records, args.splits, args.fold)
@@ -228,6 +239,9 @@ def main() -> None:
         "manifest_sha256": sha256_file(args.manifest),
         "splits_sha256": sha256_file(args.splits),
         "adapter_path": str(adapter_path),
+        "adapter_sha256": adapter_sha256,
+        "base_model_config_sha256": run_config["model_config_sha256"],
+        "base_model_index_sha256": run_config["model_index_sha256"],
         "input_protocol": INPUT_PROTOCOL,
         "classification_generation": {"do_sample": False, "num_beams": 1},
         "joint_generation": {"do_sample": False, "num_beams": 1},
