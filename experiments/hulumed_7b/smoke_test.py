@@ -109,11 +109,12 @@ def main():
     bmode, cdfi = load_case_images(record)
     conversation = make_conversation(record, "classify", include_assistant=False)
     encoded = processor(
-        conversation=conversation,
+        text=conversation,
         images=[bmode, cdfi],
-        add_generation_prompt=True,
         return_tensors="pt",
     )
+    if "modals" not in encoded:
+        encoded["modals"] = ["image"] * int(encoded["grid_sizes"].shape[0])
     inputs = {}
     for key, value in encoded.items():
         if torch.is_tensor(value):
