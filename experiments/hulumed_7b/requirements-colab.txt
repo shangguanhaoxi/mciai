@@ -15,7 +15,7 @@ pynrrd>=1.0,<2
 scikit-learn>=1.5,<2.0
 
 # Hulu-Med custom processor imports these even when only 2D images are used.
-opencv-python-headless>=4.8
+opencv-python-headless>=4.8,<4.12
 imageio>=2.34
 imageio-ffmpeg>=0.4
 ffmpeg-python>=0.2
