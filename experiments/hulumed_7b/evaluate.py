@@ -323,6 +323,12 @@ def main() -> None:
     class_metrics = classification_metrics(y_true, joint_pred)
     class_metrics["prediction_source"] = "joint_json.tumor_subtype"
     text_metrics = report_metrics(report_refs, report_preds)
+    text_metrics.update({
+        "joint_json_parse_count": json_parse_success,
+        "joint_json_parse_rate": json_parse_success / len(eval_records),
+        "joint_label_accuracy": class_metrics["accuracy"],
+        "split": args.split,
+    })
     structured_metrics = evidence_metrics(evidence_refs, evidence_preds)
     summary = {
         "model_id": MODEL_ID,
