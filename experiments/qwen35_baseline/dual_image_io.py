@@ -34,11 +34,17 @@ def load_bmode(record):
 def audit_images(records):
     from collections import Counter
     sizes=Counter()
-    for record in records:
+    import time
+    total=len(records)
+    for index,record in enumerate(records,1):
+        start=time.monotonic()
+        print(f"[dual-image audit {index}/{total}] case={record['case_id']} reading B-mode: {record['volume_path']}",flush=True)
         bmode=load_bmode(record)
+        print(f"[dual-image audit {index}/{total}] reading CDFI: {record['image_path']}",flush=True)
         with Image.open(record["image_path"]) as source:
             source.load()
             sizes[(bmode.size,source.size)]+=1
+        print(f"[dual-image audit {index}/{total}] OK {time.monotonic()-start:.2f}s",flush=True)
     print(f"[dual-image audit] {len(records)} paired cases; sizes={dict(sizes)}",flush=True)
 
 def check_grid(batch):
