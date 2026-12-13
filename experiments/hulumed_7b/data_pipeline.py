@@ -199,8 +199,8 @@ class HuluMedSFTDataset(Dataset):
 
         grid_sizes = torch.as_tensor(encoded["grid_sizes"], dtype=torch.long)
         merge_sizes = torch.as_tensor(encoded["merge_sizes"], dtype=torch.long).reshape(-1)
-        # The official GitHub Processor currently returns pixel_values/grid_sizes/merge_sizes;
-        # the model forward also requires the modality labels, which are unambiguously images here.
+        # The Hugging Face checkpoint's Processor returns modals. Keep a strict image-only
+        # fallback for compatible Processor revisions that omit this metadata.
         modals = list(encoded.get("modals", ["image"] * int(grid_sizes.shape[0])))
         if grid_sizes.ndim != 2 or grid_sizes.shape[1] != 3:
             raise RuntimeError(f"Unexpected grid_sizes shape: {tuple(grid_sizes.shape)}")
