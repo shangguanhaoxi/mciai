@@ -77,11 +77,12 @@ def generate_one(
     bmode, cdfi = load_case_images(record)
     conversation = make_conversation(record, task, include_assistant=False)
     encoded = processor(
-        conversation=conversation,
+        text=conversation,
         images=[bmode, cdfi],
-        add_generation_prompt=True,
         return_tensors="pt",
     )
+    if "modals" not in encoded:
+        encoded["modals"] = ["image"] * int(encoded["grid_sizes"].shape[0])
     required = {"input_ids", "pixel_values", "grid_sizes", "merge_sizes", "modals"}
     missing = required - set(encoded.keys())
     if missing:
