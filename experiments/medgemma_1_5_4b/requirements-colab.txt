@@ -1,0 +1,17 @@
+# Keep the CUDA-enabled PyTorch installed by Colab; do not reinstall torch.
+# Match the completed EchoVLM runtime versions where possible.
+transformers==5.27.0
+peft==0.22.0
+accelerate>=1.10,<2.0
+safetensors>=0.5.3
+huggingface_hub>=0.30.0
+tokenizers>=0.21
+sentencepiece>=0.2.0
+
+# Data, image I/O and evaluation
+numpy>=1.26
+pandas>=2.2
+Pillow>=10.0
+pynrrd>=1.0
+scikit-learn>=1.5
+pytest>=8.0
