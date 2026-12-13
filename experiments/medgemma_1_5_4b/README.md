@@ -22,17 +22,16 @@ from google.colab import drive
 drive.mount("/content/drive")
 ~~~
 
-Accept the model conditions while logged in to Hugging Face, then authenticate in Colab:
+Accept the model conditions while logged in to Hugging Face. Create the MedGemma virtual environment first (Section 5), then authenticate using its CLI if needed:
 
 ~~~bash
-python -m pip install -U huggingface_hub
-hf auth login
+/content/venvs/medgemma_15_4b/bin/hf auth login
 ~~~
 
 Download the complete official snapshot (not only the weight files):
 
 ~~~bash
-hf download google/medgemma-1.5-4b-it \
+/content/venvs/medgemma_15_4b/bin/hf download google/medgemma-1.5-4b-it \
   --local-dir /content/drive/MyDrive/data/MedGemma-1.5-4B
 ~~~
 
@@ -115,10 +114,16 @@ git checkout feature/medgemma-1.5-4b-bf16-lora
 git pull --ff-only origin feature/medgemma-1.5-4b-bf16-lora
 ~~~
 
-Install dependencies without replacing Colab's CUDA-enabled PyTorch:
+Create a dedicated virtual environment. It inherits only Colab's existing CUDA-enabled PyTorch; MedGemma's Transformers/PEFT and other dependencies are installed inside the venv and do not replace the Qwen3.5 global packages:
 
 ~~~bash
-python -m pip install -r experiments/medgemma_1_5_4b/requirements-colab.txt
+bash experiments/medgemma_1_5_4b/setup_colab_env.sh
+~~~
+
+Use the venv interpreter for every MedGemma command:
+
+~~~bash
+/content/venvs/medgemma_15_4b/bin/python -m pytest -q experiments/medgemma_1_5_4b/tests
 ~~~
 
 ## 6. Preflight, unit tests and real-model smoke test
