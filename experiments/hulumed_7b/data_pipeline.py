@@ -149,8 +149,8 @@ class HuluMedSFTDataset(Dataset):
             LABEL_TO_ID[str(item["record"]["subtype"]).strip()]
             for item in self.examples
         ]
-        if self.max_length < 8:
-            raise ValueError("max_length is too small for multimodal SFT.")
+        if self.max_length < 1:
+            raise ValueError("max_length must be positive.")
 
     def __len__(self) -> int:
         return len(self.examples)
