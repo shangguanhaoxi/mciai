@@ -1,0 +1,30 @@
+{
+  "model_id": "chaoyinshe/EchoVLM_V2_lingshu_base_7b_instruct_preview",
+  "model_family": "qwen2_5_vl",
+  "precision": "bfloat16",
+  "quantization": null,
+  "input_protocol": "dual_bmode_cdfi_clinical_v1",
+  "processor_pixels": {"min_pixels": 50176, "max_pixels": 200704},
+  "lora": {
+    "r": 64,
+    "alpha": 128,
+    "dropout": 0.1,
+    "bias": "none",
+    "target_scope": "all Linear modules under language_model; visual modules and lm_head excluded"
+  },
+  "training": {
+    "epochs": 3,
+    "batch_size": 1,
+    "gradient_accumulation_steps": 8,
+    "learning_rate": 0.0001,
+    "save_steps": 25,
+    "eval_steps": 25,
+    "max_length": 2048,
+    "optimizer": "adamw_torch",
+    "scheduler": "cosine",
+    "gradient_checkpointing": true,
+    "best_checkpoint_metric": "eval_loss",
+    "seed": 42
+  },
+  "hardware": {"recommended": "A100 40GB", "quantized_training": false}
+}
