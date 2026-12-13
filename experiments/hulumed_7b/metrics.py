@@ -114,8 +114,8 @@ def classification_metrics(
             "valid_prediction_count": len(valid_pairs),
             "malignant_recall_sensitivity": sensitivity,
             "specificity": specificity,
-            "benign_labels": ["BCA", "PA", "Warthin"],
-            "malignant_labels": ["ACC", "MEC"],
+            "benign_labels": ["PA", "Warthin", "BCA"],
+            "malignant_labels": ["MEC", "ACC"],
             "note": "Binary metrics are computed on valid five-class predictions only.",
         },
     }
