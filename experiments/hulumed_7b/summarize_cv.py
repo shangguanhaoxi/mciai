@@ -111,7 +111,16 @@ def main():
         },
         "joint_generation": {
             "joint_subtype_classification": classification_metrics(y_true, joint_pred),
-            "report_text": report_metrics(report_refs, report_preds),
+            "report_text": {
+                **report_metrics(report_refs, report_preds),
+                "joint_json_parse_count": sum(bool(row["joint_json_parse_success"]) for row in all_rows),
+                "joint_json_parse_rate": (
+                    sum(bool(row["joint_json_parse_success"]) for row in all_rows) / len(all_rows)
+                    if all_rows else None
+                ),
+                "joint_label_accuracy": classification_metrics(y_true, joint_pred)["accuracy"],
+                "split": "test_oof",
+            },
             "evidence_summary": evidence_metrics(evidence_refs, evidence_preds),
             "joint_json_parse_rate": (
                 sum(bool(row["joint_json_parse_success"]) for row in all_rows) / len(all_rows)
