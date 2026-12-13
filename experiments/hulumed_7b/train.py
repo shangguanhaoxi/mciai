@@ -259,6 +259,11 @@ def main() -> None:
     )
     model = get_peft_model(model, lora_config)
     scope_stats = assert_lora_scope(model)
+    if scope_stats["lora_layer_count"] != len(target_modules):
+        raise RuntimeError(
+            f"PEFT wrapped {scope_stats['lora_layer_count']} decoder layers, "
+            f"but {len(target_modules)} target Linear modules were discovered."
+        )
     model.print_trainable_parameters()
     print(
         f"[LoRA] decoder Linear targets={len(target_modules)} "
