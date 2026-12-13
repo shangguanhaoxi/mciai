@@ -49,6 +49,7 @@ def main():
     all_rows: list[dict[str, Any]] = []
     fold_summaries: dict[str, Any] = {}
     seen_case_ids: set[str] = set()
+    patient_to_fold: dict[str, int] = {}
 
     for fold in args.folds:
         run_id = f"{args.run_id_prefix}_seed{args.seed}_fold{fold}"
@@ -70,6 +71,14 @@ def main():
                     "The folds do not form a non-overlapping OOF partition."
                 )
             seen_case_ids.add(case_id)
+            patient_id = str(row["patient_id"])
+            previous_fold = patient_to_fold.get(patient_id)
+            if previous_fold is not None and previous_fold != fold:
+                raise RuntimeError(
+                    f"Patient {patient_id} appears in test predictions from folds "
+                    f"{previous_fold} and {fold}; patient-level OOF isolation was violated."
+                )
+            patient_to_fold[patient_id] = fold
             row["test_fold"] = fold
             all_rows.append(row)
         fold_summaries[str(fold)] = json.loads(summary_path.read_text(encoding="utf-8"))
