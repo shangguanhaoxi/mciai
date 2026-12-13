@@ -13,9 +13,6 @@ from peft import LoraConfig, get_peft_model
 from transformers import set_seed
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
-BASELINE_DIR = REPO_ROOT / "experiments" / "qwen35_baseline"
-sys.path.insert(0, str(BASELINE_DIR))
-
 from data_access import load_fold_records, load_manifest_records  # noqa: E402
 from data_pipeline import HuluMedCollator, HuluMedSFTDataset, make_conversation  # noqa: E402
 from dual_image_io import load_case_images  # noqa: E402
