@@ -35,13 +35,26 @@ def main():
         "configuration_hulumed_encoder.py",
         "processing_hulumed.py",
         "image_processing_hulumed.py",
+        "processor_config.json",
         "preprocessor_config.json",
+        "chat_template.json",
         "tokenizer_config.json",
+        "special_tokens_map.json",
+        "added_tokens.json",
+        "vocab.json",
+        "merges.txt",
     ]
     missing = [name for name in required_model_files if not (args.model_dir / name).is_file()]
+    index_path = args.model_dir / "model.safetensors.index.json"
+    if index_path.is_file():
+        weight_map = json.loads(index_path.read_text(encoding="utf-8")).get("weight_map", {})
+        missing.extend(
+            name for name in sorted(set(weight_map.values()))
+            if not (args.model_dir / name).is_file()
+        )
     if missing:
         raise FileNotFoundError(
-            f"Incomplete Hulu-Med model directory {args.model_dir}; missing files: {missing}"
+            f"Incomplete Hulu-Med model directory {args.model_dir}; missing files: {sorted(set(missing))}"
         )
 
     model_config = json.loads((args.model_dir / "config.json").read_text(encoding="utf-8"))
