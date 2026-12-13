@@ -81,7 +81,6 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--lora-alpha", type=int, default=128)
     parser.add_argument("--lora-dropout", type=float, default=0.1)
     parser.add_argument("--audit-all-images", action="store_true")
-    parser.add_argument("--no-class-balanced-sampling", action="store_true")
     parser.add_argument("--allow-case-count-mismatch", action="store_true")
     return parser.parse_args()
 
@@ -389,7 +388,7 @@ def main() -> None:
             "dataloader_num_workers": 0,
             "dataloader_pin_memory": True,
             "remove_unused_columns": False,
-            "class_balanced_sampling": not args.no_class_balanced_sampling,
+            "class_balanced_sampling": True,
             "seed": args.seed,
             "data_seed": args.seed,
         },
@@ -481,7 +480,7 @@ def main() -> None:
                 strict=True,
             )
         ],
-        balanced_sampling=not args.no_class_balanced_sampling,
+        balanced_sampling=True,
     )
 
     resume_checkpoint = restore_latest_checkpoint(drive_run, local_run) if resumable else None
