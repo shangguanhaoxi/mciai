@@ -125,7 +125,7 @@ bash experiments/medgemma_1_5_4b/setup_colab_env.sh
 Use the venv interpreter's absolute path for every MedGemma command. Colab shell cells do not retain `source venv/bin/activate` between cells:
 
 ~~~bash
-/content/venvs/medgemma_15_4b/bin//content/venvs/medgemma_15_4b/bin/python -m pytest -q experiments/medgemma_1_5_4b/tests
+/content/venvs/medgemma_15_4b/bin/python -m pytest -q experiments/medgemma_1_5_4b/tests
 ~~~
 
 ## 6. Preflight, unit tests and real-model smoke test
