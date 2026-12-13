@@ -83,8 +83,7 @@ def main():
         )
 
     y_true = [row["true_label"] for row in all_rows]
-    classify_pred = [row["classification_prediction"] for row in all_rows]
-    joint_pred = [row["joint_prediction"] for row in all_rows]
+        joint_pred = [row["joint_prediction"] for row in all_rows]
     report_refs = [row["report_reference"] for row in all_rows]
     report_preds = [row["report_prediction"] for row in all_rows]
     evidence_refs = [row["evidence_reference"] for row in all_rows]
@@ -100,10 +99,6 @@ def main():
         "classification_task": {
             **classification_metrics(y_true, joint_pred),
             "prediction_source": "joint_json.tumor_subtype",
-        },
-        "classification_only_diagnostic": {
-            **classification_metrics(y_true, classify_pred),
-            "prediction_source": "classification_only_prompt",
         },
         "joint_generation": {
             "joint_subtype_classification": classification_metrics(y_true, joint_pred),
@@ -128,7 +123,6 @@ def main():
         "unique_oof_case_count": len(all_rows),
         "classification_macro_f1": summary["classification_task"]["macro_f1"],
         "classification_balanced_accuracy": summary["classification_task"]["balanced_accuracy"],
-        "classification_only_diagnostic_macro_f1": summary["classification_only_diagnostic"]["macro_f1"],
         "joint_json_parse_rate": summary["joint_generation"]["joint_json_parse_rate"],
         "report_char_rouge_l": summary["joint_generation"]["report_text"]["char_rouge_l_mean"],
         "evidence_micro_field_accuracy": summary["joint_generation"]["evidence_summary"]["micro_field_accuracy"],
