@@ -136,14 +136,27 @@ def _check_model_directory(model_dir: Path) -> None:
         "configuration_hulumed_encoder.py",
         "processing_hulumed.py",
         "image_processing_hulumed.py",
+        "processor_config.json",
         "preprocessor_config.json",
+        "chat_template.json",
         "tokenizer_config.json",
+        "special_tokens_map.json",
+        "added_tokens.json",
+        "vocab.json",
+        "merges.txt",
     ]
     missing = [name for name in required if not (model_dir / name).is_file()]
+    index_path = model_dir / "model.safetensors.index.json"
+    if index_path.is_file():
+        weight_map = json.loads(index_path.read_text(encoding="utf-8")).get("weight_map", {})
+        shard_names = sorted(set(weight_map.values()))
+        missing.extend(
+            name for name in shard_names if not (model_dir / name).is_file()
+        )
     if missing:
         raise FileNotFoundError(
             "The Hulu-Med model directory is incomplete. Missing files: "
-            f"{missing}. Download the complete official repository, including custom Python code."
+            f"{sorted(set(missing))}. Download the complete official repository, including custom Python code and all shards."
         )
 
 
