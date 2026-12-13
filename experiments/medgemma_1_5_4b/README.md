@@ -116,7 +116,7 @@ git checkout feature/medgemma-1.5-4b-bf16-lora
 git pull --ff-only origin feature/medgemma-1.5-4b-bf16-lora
 ~~~
 
-Create a dedicated virtual environment using `--system-site-packages` so it can reuse Colab's preinstalled CUDA PyTorch without reinstalling a large CUDA wheel. The venv's MedGemma dependency versions are installed locally and take precedence over conflicting base versions; the global Qwen3.5 environment is not modified. Base packages remain visible as fallback, so this is an isolated install target rather than a fully sealed environment:
+Create a dedicated virtual environment using `--system-site-packages` so it can reuse Colab's preinstalled CUDA PyTorch without reinstalling a large CUDA wheel. The experiment's direct dependencies are explicitly installed inside the venv with `--ignore-installed --no-deps`; this prevents Qwen's global Transformers/PEFT versions from being silently reused. Their transitive dependencies fall back to Colab's base packages. The global Qwen3.5 environment is not modified:
 
 ~~~bash
 bash experiments/medgemma_1_5_4b/setup_colab_env.sh
