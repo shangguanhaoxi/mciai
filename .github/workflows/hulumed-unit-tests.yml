@@ -31,12 +31,12 @@ jobs:
           python -m pip install torch==2.4.0 --index-url https://download.pytorch.org/whl/cpu
           python -m pip install \
             transformers==4.51.2 \
-            numpy>=1.26,<2.0 \
-            pandas>=2.2,<3.0 \
-            Pillow>=10.0 \
-            pynrrd>=1.0,<2 \
-            scikit-learn>=1.5,<2.0 \
-            pytest>=8.0
+            "numpy>=1.26,<2.0" \
+            "pandas>=2.2,<3.0" \
+            "Pillow>=10.0" \
+            "pynrrd>=1.0,<2" \
+            "scikit-learn>=1.5,<2.0" \
+            "pytest>=8.0"
 
       - name: Run Hulu-Med unit tests
         run: python -m pytest -q experiments/hulumed_7b/tests
