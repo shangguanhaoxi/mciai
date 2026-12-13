@@ -53,8 +53,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--split", choices=("train", "validation", "test"), default="test")
     parser.add_argument("--tag", default="test_v1")
-    parser.add_argument("--max-new-tokens-classify", type=int, default=16)
-    parser.add_argument("--max-new-tokens-joint", type=int, default=512)
+        parser.add_argument("--max-new-tokens-joint", type=int, default=512)
     parser.add_argument("--limit", type=int, default=0)
     return parser.parse_args()
 
@@ -159,7 +158,7 @@ def main() -> None:
     require_bf16_cuda()
     if args.fold not in range(5) or args.limit < 0:
         raise ValueError("Invalid fold or limit.")
-    if args.max_new_tokens_classify < 1 or args.max_new_tokens_joint < 1:
+    if args.max_new_tokens_joint < 1:
         raise ValueError("Generation token limits must be positive.")
     if not re.fullmatch(r"[A-Za-z0-9_-]+", args.run_id):
         raise ValueError("run-id must contain only letters, numbers, '_' or '-'.")
@@ -234,8 +233,7 @@ def main() -> None:
         "split": args.split,
         "seed": args.seed,
         "limit": args.limit,
-        "max_new_tokens_classify": args.max_new_tokens_classify,
-        "max_new_tokens_joint": args.max_new_tokens_joint,
+            "max_new_tokens_joint": args.max_new_tokens_joint,
         "manifest_sha256": sha256_file(args.manifest),
         "splits_sha256": sha256_file(args.splits),
         "adapter_path": str(adapter_path),
@@ -243,8 +241,7 @@ def main() -> None:
         "base_model_config_sha256": run_config["model_config_sha256"],
         "base_model_index_sha256": run_config["model_index_sha256"],
         "input_protocol": INPUT_PROTOCOL,
-        "classification_generation": {"do_sample": False, "num_beams": 1},
-        "joint_generation": {"do_sample": False, "num_beams": 1},
+            "joint_generation": {"do_sample": False, "num_beams": 1},
         "is_complete_test_split": args.split == "test" and args.limit == 0,
     }
     write_json(output_dir / "protocol.json", protocol)
@@ -268,8 +265,7 @@ def main() -> None:
 
     predictions: list[dict[str, Any]] = []
     y_true: list[str] = []
-    classify_pred: list[str] = []
-    joint_pred: list[str] = []
+        joint_pred: list[str] = []
     report_refs: list[str] = []
     report_preds: list[str] = []
     evidence_refs: list[dict[str, Any]] = []
@@ -277,16 +273,12 @@ def main() -> None:
     json_parse_success = 0
 
     for index, record in enumerate(eval_records, start=1):
-        classify_raw = generate_one(
-            model, processor, record, "classify", args.max_new_tokens_classify
-        )
         joint_raw = generate_one(
             model, processor, record, "joint", args.max_new_tokens_joint
         )
         parsed = extract_json_object(joint_raw)
         json_parse_success += int(bool(parsed))
 
-        classify_label = extract_label(classify_raw)
         joint_label = (
             str(parsed.get("tumor_subtype"))
             if parsed and str(parsed.get("tumor_subtype")) in LABELS_CODES
@@ -301,9 +293,7 @@ def main() -> None:
             "patient_id": str(record["patient_id"]),
             "gland_code": str(record["gland_code"]),
             "true_label": str(record["subtype"]),
-            "classification_prediction": classify_label,
-            "classification_raw": classify_raw,
-            "joint_prediction": joint_label,
+                "joint_prediction": joint_label,
             "joint_raw": joint_raw,
             "joint_json_parse_success": bool(parsed),
             "report_reference": str(record.get("report_text", "")),
@@ -313,8 +303,7 @@ def main() -> None:
         }
         predictions.append(row)
         y_true.append(row["true_label"])
-        classify_pred.append(classify_label)
-        joint_pred.append(joint_label)
+            joint_pred.append(joint_label)
         report_refs.append(row["report_reference"])
         report_preds.append(report_prediction)
         evidence_refs.append(evidence_reference)
@@ -323,10 +312,8 @@ def main() -> None:
         if index % 5 == 0 or index == len(eval_records):
             print(f"[Evaluation] {index}/{len(eval_records)} cases completed.", flush=True)
 
-    # EchoVLM's primary test classification metric is derived from the joint JSON field,
-    # not from a separate classification-only generation. Keep the latter as a diagnostic.
-    classification_only_metrics = classification_metrics(y_true, classify_pred)
-    classification_only_metrics["prediction_source"] = "classification_only_prompt"
+    # Match the EchoVLM evaluator: the primary classification metric is extracted from
+    # the joint JSON tumor_subtype field, using one joint generation per case.
     class_metrics = classification_metrics(y_true, joint_pred)
     class_metrics["prediction_source"] = "joint_json.tumor_subtype"
     text_metrics = report_metrics(report_refs, report_preds)
@@ -338,8 +325,7 @@ def main() -> None:
         "split": args.split,
         "case_count": len(eval_records),
         "classification_task": class_metrics,
-        "classification_only_diagnostic": classification_only_metrics,
-        "joint_generation": {
+            "joint_generation": {
             "joint_json_parse_count": json_parse_success,
             "joint_json_parse_rate": json_parse_success / len(eval_records),
             "joint_subtype_classification": class_metrics,
@@ -351,8 +337,7 @@ def main() -> None:
 
     _write_jsonl(output_dir / "predictions.jsonl", predictions)
     _write_confusion_csv(output_dir / "classification_confusion_matrix.csv", class_metrics)
-    _write_confusion_csv(output_dir / "classification_only_confusion_matrix.csv", classification_only_metrics)
-    write_json(output_dir / "summary.json", summary)
+        write_json(output_dir / "summary.json", summary)
     write_json(
         output_dir / "status.json",
         {"status": "completed", "case_count": len(eval_records), "json_parse_success": json_parse_success},
@@ -361,8 +346,7 @@ def main() -> None:
     print(json.dumps({
         "classification_macro_f1": class_metrics["macro_f1"],
         "classification_balanced_accuracy": class_metrics["balanced_accuracy"],
-        "classification_only_diagnostic_macro_f1": classification_only_metrics["macro_f1"],
-        "joint_json_parse_rate": summary["joint_generation"]["joint_json_parse_rate"],
+            "joint_json_parse_rate": summary["joint_generation"]["joint_json_parse_rate"],
         "report_char_rouge_l": text_metrics["char_rouge_l_mean"],
         "evidence_micro_field_accuracy": structured_metrics["micro_field_accuracy"],
     }, ensure_ascii=False, indent=2))
