@@ -1,6 +1,6 @@
 #!/usr/bin/env python
 # -*- coding: utf-8 -*-
-"""Evaluate a Hulu-Med BF16 LoRA adapter on one frozen MCIAI fold split."""
+"""Evaluate Hulu-Med-7B using the same joint-generation test protocol as EchoVLM."""
 
 from __future__ import annotations
 
@@ -22,19 +22,14 @@ sys.path.insert(0, str(BASELINE_DIR))
 
 from drive_sync import require_drive_mount, write_json  # noqa: E402
 from data_access import load_fold_records, load_manifest_records, sha256_file  # noqa: E402
-from data_pipeline import LABELS, evidence_payload, make_conversation  # noqa: E402
+from data_pipeline import evidence_payload, make_conversation  # noqa: E402
 from dual_image_io import INPUT_PROTOCOL, load_case_images  # noqa: E402
-from metrics import (  # noqa: E402
-    classification_metrics,
-    evidence_metrics,
-    extract_json_object,
-    extract_label,
-    report_metrics,
-)
+from metrics import classification_metrics, evidence_metrics, extract_json_object, report_metrics  # noqa: E402
 from model_utils import load_hulumed_model, load_hulumed_processor, require_bf16_cuda  # noqa: E402
 
 
 MODEL_ID = "ZJU-AI4H/Hulu-Med-7B"
+LABEL_CODES = {"ACC", "BCA", "MEC", "PA", "Warthin"}
 
 
 def parse_args() -> argparse.Namespace:
@@ -53,7 +48,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--split", choices=("train", "validation", "test"), default="test")
     parser.add_argument("--tag", default="test_v1")
-        parser.add_argument("--max-new-tokens-joint", type=int, default=512)
+    parser.add_argument("--max-new-tokens-joint", type=int, default=512)
     parser.add_argument("--limit", type=int, default=0)
     return parser.parse_args()
 
@@ -114,9 +109,8 @@ def generate_one(
     if hasattr(output_ids, "sequences"):
         output_ids = output_ids.sequences
 
-    # The Hulu-Med custom generate() path may initialize an empty/dummy input_ids
-    # because it forwards multimodal inputs as inputs_embeds. Strip a prompt prefix
-    # only when the returned sequence demonstrably contains the exact input_ids.
+    # The Hulu-Med custom generate() path may initialize empty/dummy input_ids
+    # because it forwards multimodal inputs as inputs_embeds. Strip only a verified prefix.
     input_ids = inputs["input_ids"]
     if (
         output_ids.ndim == 2
@@ -159,7 +153,7 @@ def main() -> None:
     if args.fold not in range(5) or args.limit < 0:
         raise ValueError("Invalid fold or limit.")
     if args.max_new_tokens_joint < 1:
-        raise ValueError("Generation token limits must be positive.")
+        raise ValueError("max-new-tokens-joint must be positive.")
     if not re.fullmatch(r"[A-Za-z0-9_-]+", args.run_id):
         raise ValueError("run-id must contain only letters, numbers, '_' or '-'.")
     if not re.fullmatch(r"[A-Za-z0-9_-]+", args.tag):
@@ -172,6 +166,7 @@ def main() -> None:
     if not run_config_path.is_file():
         raise FileNotFoundError(f"Training metadata not found: {run_config_path}")
     run_config = json.loads(run_config_path.read_text(encoding="utf-8"))
+
     run_status_path = drive_run / "_RUN_STATUS.json"
     if not run_status_path.is_file():
         raise RuntimeError("Training run has no final status marker; do not evaluate an incomplete run.")
@@ -233,7 +228,7 @@ def main() -> None:
         "split": args.split,
         "seed": args.seed,
         "limit": args.limit,
-            "max_new_tokens_joint": args.max_new_tokens_joint,
+        "max_new_tokens_joint": args.max_new_tokens_joint,
         "manifest_sha256": sha256_file(args.manifest),
         "splits_sha256": sha256_file(args.splits),
         "adapter_path": str(adapter_path),
@@ -241,7 +236,7 @@ def main() -> None:
         "base_model_config_sha256": run_config["model_config_sha256"],
         "base_model_index_sha256": run_config["model_index_sha256"],
         "input_protocol": INPUT_PROTOCOL,
-            "joint_generation": {"do_sample": False, "num_beams": 1},
+        "joint_generation": {"do_sample": False, "num_beams": 1},
         "is_complete_test_split": args.split == "test" and args.limit == 0,
     }
     write_json(output_dir / "protocol.json", protocol)
@@ -249,7 +244,7 @@ def main() -> None:
 
     print(
         f"[Data] fold={args.fold} split={args.split} cases={len(eval_records)} "
-        f"(classification and joint generation)",
+        "(joint JSON generation; classification is read from tumor_subtype)",
         flush=True,
     )
     processor = load_hulumed_processor(args.model_dir)
@@ -265,7 +260,7 @@ def main() -> None:
 
     predictions: list[dict[str, Any]] = []
     y_true: list[str] = []
-        joint_pred: list[str] = []
+    joint_pred: list[str] = []
     report_refs: list[str] = []
     report_preds: list[str] = []
     evidence_refs: list[dict[str, Any]] = []
@@ -281,7 +276,7 @@ def main() -> None:
 
         joint_label = (
             str(parsed.get("tumor_subtype"))
-            if parsed and str(parsed.get("tumor_subtype")) in LABELS_CODES
+            if parsed and str(parsed.get("tumor_subtype")) in LABEL_CODES
             else "INVALID"
         )
         report_prediction = str(parsed.get("ultrasound_report", "") or "").strip() if parsed else ""
@@ -293,7 +288,7 @@ def main() -> None:
             "patient_id": str(record["patient_id"]),
             "gland_code": str(record["gland_code"]),
             "true_label": str(record["subtype"]),
-                "joint_prediction": joint_label,
+            "joint_prediction": joint_label,
             "joint_raw": joint_raw,
             "joint_json_parse_success": bool(parsed),
             "report_reference": str(record.get("report_text", "")),
@@ -303,7 +298,7 @@ def main() -> None:
         }
         predictions.append(row)
         y_true.append(row["true_label"])
-            joint_pred.append(joint_label)
+        joint_pred.append(joint_label)
         report_refs.append(row["report_reference"])
         report_preds.append(report_prediction)
         evidence_refs.append(evidence_reference)
@@ -312,8 +307,7 @@ def main() -> None:
         if index % 5 == 0 or index == len(eval_records):
             print(f"[Evaluation] {index}/{len(eval_records)} cases completed.", flush=True)
 
-    # Match the EchoVLM evaluator: the primary classification metric is extracted from
-    # the joint JSON tumor_subtype field, using one joint generation per case.
+    # Match the EchoVLM evaluator: primary classification is extracted from joint JSON.
     class_metrics = classification_metrics(y_true, joint_pred)
     class_metrics["prediction_source"] = "joint_json.tumor_subtype"
     text_metrics = report_metrics(report_refs, report_preds)
@@ -325,7 +319,7 @@ def main() -> None:
         "split": args.split,
         "case_count": len(eval_records),
         "classification_task": class_metrics,
-            "joint_generation": {
+        "joint_generation": {
             "joint_json_parse_count": json_parse_success,
             "joint_json_parse_rate": json_parse_success / len(eval_records),
             "joint_subtype_classification": class_metrics,
@@ -337,7 +331,7 @@ def main() -> None:
 
     _write_jsonl(output_dir / "predictions.jsonl", predictions)
     _write_confusion_csv(output_dir / "classification_confusion_matrix.csv", class_metrics)
-        write_json(output_dir / "summary.json", summary)
+    write_json(output_dir / "summary.json", summary)
     write_json(
         output_dir / "status.json",
         {"status": "completed", "case_count": len(eval_records), "json_parse_success": json_parse_success},
@@ -346,13 +340,10 @@ def main() -> None:
     print(json.dumps({
         "classification_macro_f1": class_metrics["macro_f1"],
         "classification_balanced_accuracy": class_metrics["balanced_accuracy"],
-            "joint_json_parse_rate": summary["joint_generation"]["joint_json_parse_rate"],
+        "joint_json_parse_rate": summary["joint_generation"]["joint_json_parse_rate"],
         "report_char_rouge_l": text_metrics["char_rouge_l_mean"],
         "evidence_micro_field_accuracy": structured_metrics["micro_field_accuracy"],
     }, ensure_ascii=False, indent=2))
-
-
-LABELS_CODES = {"ACC", "BCA", "MEC", "PA", "Warthin"}
 
 
 if __name__ == "__main__":
