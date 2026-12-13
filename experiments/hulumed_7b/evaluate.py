@@ -284,7 +284,7 @@ def main() -> None:
             model, processor, record, "joint", args.max_new_tokens_joint
         )
         parsed = extract_json_object(joint_raw)
-        json_parse_success += int(parsed is not None)
+        json_parse_success += int(bool(parsed))
 
         classify_label = extract_label(classify_raw)
         joint_label = (
@@ -305,7 +305,7 @@ def main() -> None:
             "classification_raw": classify_raw,
             "joint_prediction": joint_label,
             "joint_raw": joint_raw,
-            "joint_json_parse_success": parsed is not None,
+            "joint_json_parse_success": bool(parsed),
             "report_reference": str(record.get("report_text", "")),
             "report_prediction": report_prediction,
             "evidence_reference": evidence_reference,
