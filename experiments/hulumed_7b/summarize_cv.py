@@ -83,7 +83,7 @@ def main():
         )
 
     y_true = [row["true_label"] for row in all_rows]
-        joint_pred = [row["joint_prediction"] for row in all_rows]
+    joint_pred = [row["joint_prediction"] for row in all_rows]
     report_refs = [row["report_reference"] for row in all_rows]
     report_preds = [row["report_prediction"] for row in all_rows]
     evidence_refs = [row["evidence_reference"] for row in all_rows]
