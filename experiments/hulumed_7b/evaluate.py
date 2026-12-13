@@ -323,8 +323,12 @@ def main() -> None:
         if index % 5 == 0 or index == len(eval_records):
             print(f"[Evaluation] {index}/{len(eval_records)} cases completed.", flush=True)
 
-    class_metrics = classification_metrics(y_true, classify_pred)
-    joint_class_metrics = classification_metrics(y_true, joint_pred)
+    # EchoVLM's primary test classification metric is derived from the joint JSON field,
+    # not from a separate classification-only generation. Keep the latter as a diagnostic.
+    classification_only_metrics = classification_metrics(y_true, classify_pred)
+    classification_only_metrics["prediction_source"] = "classification_only_prompt"
+    class_metrics = classification_metrics(y_true, joint_pred)
+    class_metrics["prediction_source"] = "joint_json.tumor_subtype"
     text_metrics = report_metrics(report_refs, report_preds)
     structured_metrics = evidence_metrics(evidence_refs, evidence_preds)
     summary = {
@@ -334,10 +338,11 @@ def main() -> None:
         "split": args.split,
         "case_count": len(eval_records),
         "classification_task": class_metrics,
+        "classification_only_diagnostic": classification_only_metrics,
         "joint_generation": {
             "joint_json_parse_count": json_parse_success,
             "joint_json_parse_rate": json_parse_success / len(eval_records),
-            "joint_subtype_classification": joint_class_metrics,
+            "joint_subtype_classification": class_metrics,
             "report_text": text_metrics,
             "evidence_summary": structured_metrics,
         },
@@ -346,7 +351,7 @@ def main() -> None:
 
     _write_jsonl(output_dir / "predictions.jsonl", predictions)
     _write_confusion_csv(output_dir / "classification_confusion_matrix.csv", class_metrics)
-    _write_confusion_csv(output_dir / "joint_confusion_matrix.csv", joint_class_metrics)
+    _write_confusion_csv(output_dir / "classification_only_confusion_matrix.csv", classification_only_metrics)
     write_json(output_dir / "summary.json", summary)
     write_json(
         output_dir / "status.json",
@@ -356,7 +361,7 @@ def main() -> None:
     print(json.dumps({
         "classification_macro_f1": class_metrics["macro_f1"],
         "classification_balanced_accuracy": class_metrics["balanced_accuracy"],
-        "joint_macro_f1": joint_class_metrics["macro_f1"],
+        "classification_only_diagnostic_macro_f1": classification_only_metrics["macro_f1"],
         "joint_json_parse_rate": summary["joint_generation"]["joint_json_parse_rate"],
         "report_char_rouge_l": text_metrics["char_rouge_l_mean"],
         "evidence_micro_field_accuracy": structured_metrics["micro_field_accuracy"],
