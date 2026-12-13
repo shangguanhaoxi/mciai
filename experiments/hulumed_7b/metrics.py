@@ -80,7 +80,7 @@ def classification_metrics(
     report = classification_report(
         y_true,
         y_pred,
-        labels=matrix_labels,
+        labels=LABEL_CODES,
         output_dict=True,
         zero_division=0,
     )
