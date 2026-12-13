@@ -74,9 +74,10 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--split", choices=("train", "validation", "test"), default="test",
                         help="选择评估的数据划分；train 结果属于训练集拟合诊断，不代表泛化性能。")
     parser.add_argument("--seed", type=int, default=42)
-    parser.add_argument("--workers", type=int, default=4)
-    parser.add_argument("--batch-size", type=int, default=8)
-    parser.add_argument("--tag", default="evaluation_joint_v1")
+    parser.add_argument("--workers", type=int, default=0, help="CPU threads per GPU process; 0=auto")
+    parser.add_argument("--gpu-workers", type=int, default=2, help="Independent GPU inference processes on CUDA device 0")
+    parser.add_argument("--batch-size", type=int, default=1, help="Generation batch per GPU process")
+    parser.add_argument("--tag", default="evaluation_joint_gpu_v1")
     parser.add_argument("--max-new-tokens-joint", type=int, default=512)
     parser.add_argument("--limit", type=int, default=0, help="仅评估前 N 个样本用于冒烟测试；0 表示全部。")
     parser.add_argument("--keep-drive-mounted", action="store_true")
@@ -237,16 +238,9 @@ def main() -> None:
     print(f"[数据] fold={args.fold} split={args.split} cases={len(eval_records)}")
     print(f"[加载] 基座模型：{args.model_dir}")
     print(f"[加载] LoRA Adapter：{adapter_path}")
-    processor_dir = adapter_path if (adapter_path / "tokenizer_config.json").is_file() else args.model_dir
-    processor = AutoProcessor.from_pretrained(str(processor_dir), local_files_only=True)
-    model = load_qwen_model(args.model_dir, args.finetune_mode, training=False)
-    model = PeftModel.from_pretrained(model, str(adapter_path), is_trainable=False)
-    model.config.use_cache = True
-    model.eval()
-
-    from joint_parallel import JointEngine, atomic_json, digest
-    import hashlib
-    if min(args.workers,args.batch_size,args.max_new_tokens_joint)<1 or args.limit<0:
+    from joint_parallel import atomic_json, digest
+    from gpu_parallel import run_gpu_workers
+    if args.workers<0 or min(args.gpu_workers,args.batch_size,args.max_new_tokens_joint)<1 or args.limit<0:
         raise ValueError("Invalid evaluation settings")
     if not re.fullmatch(r"[A-Za-z0-9_-]+",args.tag):
         raise ValueError("Invalid evaluation tag")
@@ -255,14 +249,14 @@ def main() -> None:
     evaluation_dir_name = args.tag if args.split=="test" else f"{args.tag}_{args.split}"
     output = drive_run / evaluation_dir_name
     protocol = dict(run_id=run_id,fold=args.fold,split=args.split,seed=args.seed,
-                    limit=args.limit,workers=args.workers,batch_size=args.batch_size,
+                    limit=args.limit,workers=args.workers,gpu_workers=args.gpu_workers,batch_size=args.batch_size,
                     max_new_tokens=args.max_new_tokens_joint,mode=args.finetune_mode,
                     adapter_sha=digest(adapter_path/"adapter_model.safetensors"),
                     adapter_config_sha=digest(adapter_path/"adapter_config.json"),
                     manifest_sha=digest(args.manifest),splits_sha=digest(args.splits),
                     model_config_sha=digest(args.model_dir/"config.json"),
                     code_sha={name:digest(Path(__file__).with_name(name)) for name in
-                              ("evaluate.py","joint_parallel.py","data_pipeline.py","dual_image_io.py","model_utils.py")},
+                              ("evaluate.py","joint_parallel.py","gpu_parallel.py","data_pipeline.py","dual_image_io.py","model_utils.py")},
                     torch_version=str(torch.__version__),
                     transformers_version=__import__("transformers").__version__,
                     peft_version=__import__("peft").__version__)
@@ -271,21 +265,15 @@ def main() -> None:
         raise RuntimeError("Evaluation cache protocol mismatch; choose a new --tag")
     atomic_json(protocol_path,protocol)
     atomic_json(output/"status.json",{"status":"running"})
-    engine=JointEngine(model,processor,args.max_new_tokens_joint,args.workers,args.batch_size)
+    selected=[next((r for r in validation_records if r["subtype"]==c["code"]),None) for c in LABELS]
+    selected=[r for r in selected if r is not None]
+    used={str(r["case_id"]) for r in selected}
+    selected.extend(r for r in validation_records if str(r["case_id"]) not in used)
     try:
-        parity_path=output/"batch_parity.json"
-        if parity_path.exists():
-            engine.batch_enabled=json.loads(parity_path.read_text())["enabled"]
-        else:
-            # Select validation cases only, with available subtype coverage.
-            selected=[next((r for r in validation_records if r["subtype"]==c["code"]),None) for c in LABELS]
-            selected=[r for r in selected if r is not None]
-            used={str(r["case_id"]) for r in selected}
-            selected.extend(r for r in validation_records if str(r["case_id"]) not in used)
-            engine.parity(selected[:args.batch_size],parity_path)
-        raw_outputs=engine.run(eval_records,output/"raw_cache")
-    finally:
-        engine.close()
+        raw_outputs=run_gpu_workers(args,eval_records,selected[:args.batch_size],adapter_path,output)
+    except BaseException as exc:
+        atomic_json(output/"status.json",{"status":"failed","error":str(exc)[:1000]})
+        raise
 
     # 任务二：在所选 split 上评估联合报告和影像证据摘要，不使用历史质检标记筛选。
     report_records = list(eval_records)
