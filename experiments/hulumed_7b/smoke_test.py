@@ -109,8 +109,9 @@ def main():
     bmode, cdfi = load_case_images(record)
     conversation = make_conversation(record, "classify", include_assistant=False)
     encoded = processor(
-        text=conversation,
+        conversation=conversation,
         images=[bmode, cdfi],
+        add_generation_prompt=True,
         return_tensors="pt",
     )
     if "modals" not in encoded:
