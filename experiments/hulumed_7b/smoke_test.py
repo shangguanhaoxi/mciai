@@ -70,6 +70,10 @@ def main():
         ),
     )
     scope = assert_lora_scope(model)
+    if scope["lora_layer_count"] != len(targets):
+        raise RuntimeError(
+            f"PEFT wrapped {scope['lora_layer_count']} modules but {len(targets)} decoder Linear targets were found."
+        )
     print(f"[Smoke] decoder Linear target count={len(targets)} scope={scope}", flush=True)
 
     dataset = HuluMedSFTDataset([record], processor, args.max_length, include_joint=True)
