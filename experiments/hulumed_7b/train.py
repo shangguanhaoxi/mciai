@@ -28,9 +28,6 @@ from transformers import Trainer, TrainingArguments, set_seed
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 MODEL_DIR = Path(__file__).resolve().parent
-BASELINE_DIR = REPO_ROOT / "experiments" / "qwen35_baseline"
-sys.path.insert(0, str(BASELINE_DIR))
-
 from drive_sync import (  # noqa: E402
     DriveSyncCallback,
     finalize_run,
