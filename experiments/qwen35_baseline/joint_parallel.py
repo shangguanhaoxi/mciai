@@ -133,7 +133,7 @@ class JointEngine:
         self.batch_enabled=False
         return [self.generate([m],False)[0] for m in messages]
 
-    def run(self,records,cache):
+    def run(self,records,cache,progress_prefix='joint'):
         cache.mkdir(parents=True,exist_ok=True)
         rows=[]
         start=time.monotonic()
@@ -167,7 +167,7 @@ class JointEngine:
                 rows.append(row)
             n=len(rows)
             rate=(n-done)/max(time.monotonic()-start,1e-6)
-            print(f"[joint] {n}/{len(records)} ETA={(len(records)-n)/rate/60:.1f} min",flush=True)
+            print(f"[{progress_prefix}] {n}/{len(records)} ETA={(len(records)-n)/rate/60:.1f} min",flush=True)
         by_id={r["case_id"]:r["raw"] for r in rows}
         if len(by_id)!=len(records) or set(by_id)!={str(r["case_id"]) for r in records}:
             raise RuntimeError("Incomplete or duplicate evaluation coverage")
