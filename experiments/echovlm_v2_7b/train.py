@@ -34,6 +34,10 @@ for _path in (str(ECHO_DIR), str(BASELINE_DIR)):
 sys.path.insert(0, str(BASELINE_DIR))
 sys.path.insert(0, str(ECHO_DIR))
 
+import data_pipeline as baseline_data_pipeline
+from transformers_compat import apply_echovlm_chat_template
+# Override only this EchoVLM process; leave the shared Qwen3.5 implementation unchanged.
+baseline_data_pipeline.apply_chat_template = apply_echovlm_chat_template
 from data_pipeline import LABELS, LABEL_TO_ID, MultimodalCollator, MultimodalSFTDataset
 from dual_image_io import INPUT_PROTOCOL, audit_images
 from drive_sync import (
