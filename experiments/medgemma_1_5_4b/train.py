@@ -503,6 +503,10 @@ def main() -> None:
         remove_unused_columns=False,
         report_to="none",
         logging_first_step=True,
+        save_only_model=False,
+        dataloader_drop_last=False,
+        eval_accumulation_steps=1,
+        run_name=run_id,
         save_safetensors=True,
     )
     trainer = ClassBalancedTrainer(
