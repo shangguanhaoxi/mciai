@@ -40,7 +40,7 @@ class FakeProcessor:
             "input_ids": torch.tensor([ids]),
             "attention_mask": torch.ones((1, len(ids)), dtype=torch.long),
             "token_type_ids": torch.tensor([token_type_ids]),
-            "pixel_values": torch.ones((1, 2, 3, 8, 8), dtype=torch.float32),
+            "pixel_values": torch.ones((2, 3, 8, 8), dtype=torch.float32),
         }
 
 
@@ -106,7 +106,7 @@ def test_dataset_masks_prompt_and_collator_stacks_two_images(tmp_path):
     batch = MedGemmaCollator(processor)([first, dataset[1]])
     assert batch["input_ids"].shape == (2, 7)
     assert batch["labels"].shape == (2, 7)
-    assert batch["pixel_values"].shape == (2, 2, 3, 8, 8)
+    assert batch["pixel_values"].shape == (4, 3, 8, 8)
     assert batch["pixel_values"].dtype == torch.bfloat16
     assert batch["token_type_ids"].shape == (2, 7)
 
