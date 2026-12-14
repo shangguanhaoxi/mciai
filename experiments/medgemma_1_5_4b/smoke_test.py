@@ -140,8 +140,7 @@ def main():
             max_new_tokens=args.max_new_tokens,
             do_sample=False,
             use_cache=True,
-            pad_token_id=processor.tokenizer.eos_token_id,
-            eos_token_id=processor.tokenizer.eos_token_id,
+            # Preserve the checkpoint's native generation_config EOS/pad IDs.
         )
     input_length = inputs["input_ids"].shape[-1]
     if not torch.equal(generated[:, :input_length], inputs["input_ids"]):
