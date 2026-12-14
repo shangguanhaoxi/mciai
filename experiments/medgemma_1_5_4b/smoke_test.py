@@ -97,7 +97,7 @@ def main():
         }
         if batch["pixel_values"].dtype != torch.bfloat16:
             raise AssertionError("pixel_values must be BF16.")
-        if batch["pixel_values"].shape[1] != 2:
+        if batch["pixel_values"].ndim != 4 or batch["pixel_values"].shape[0] != 2:
             raise AssertionError("Expected exactly two images in B-mode/CDFI order.")
         outputs = model(**batch)
         if outputs.loss is None or not torch.isfinite(outputs.loss):
@@ -131,7 +131,7 @@ def main():
     inputs = {}
     for key, value in encoded.items():
         if key == "pixel_values":
-            inputs[key] = value.unsqueeze(0).to(device="cuda", dtype=torch.bfloat16)
+            inputs[key] = value.to(device="cuda", dtype=torch.bfloat16)
         else:
             inputs[key] = value.unsqueeze(0).to("cuda")
     with torch.inference_mode():
