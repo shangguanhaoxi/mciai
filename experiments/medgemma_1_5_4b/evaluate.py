@@ -80,11 +80,11 @@ def _move_generation_inputs_to_cuda(encoded: dict[str, Any]) -> dict[str, Any]:
     for key, value in encoded.items():
         if torch.is_tensor(value):
             if key == "pixel_values":
-                value = value.unsqueeze(0).to(device="cuda", dtype=torch.bfloat16)
+                value = value.to(device="cuda", dtype=torch.bfloat16)
             else:
                 value = value.unsqueeze(0).to(device="cuda")
             inputs[key] = value
-    if inputs["pixel_values"].shape[1] != 2:
+    if inputs["pixel_values"].ndim != 4 or inputs["pixel_values"].shape[0] != 2:
         raise RuntimeError(
             f"Expected two images [B-mode,CDFI], got {tuple(inputs['pixel_values'].shape)}."
         )
