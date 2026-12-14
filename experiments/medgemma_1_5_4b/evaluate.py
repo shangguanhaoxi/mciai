@@ -112,8 +112,7 @@ def generate_joint(
             do_sample=False,
             num_beams=1,
             use_cache=True,
-            pad_token_id=processor.tokenizer.eos_token_id,
-            eos_token_id=processor.tokenizer.eos_token_id,
+            # Preserve the checkpoint's native generation_config EOS/pad IDs.
         )
     if hasattr(output_ids, "sequences"):
         output_ids = output_ids.sequences
@@ -231,7 +230,8 @@ def main() -> None:
         "model_config_sha256": run_config["model_config_sha256"],
         "model_weight_files": run_config["model_weight_files"],
         "input_protocol": INPUT_PROTOCOL,
-        "generation": {"do_sample": False, "num_beams": 1},
+        "generation": {"do_sample": False, "num_beams": 1, "eos_pad_policy": "native_model_generation_config"},
+        "json_parser": "first_object_raw_decode_v2",
         "evaluation_protocol": "joint_only_v1",
         "is_complete_test_split": args.split == "test" and args.limit == 0,
     }
