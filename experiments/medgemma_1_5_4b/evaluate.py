@@ -62,6 +62,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--max-new-tokens-joint", type=int, default=512)
     parser.add_argument("--max-length", type=int, default=2048)
     parser.add_argument("--limit", type=int, default=0)
+    parser.add_argument("--debug-generation", action="store_true", help="Print raw generation for diagnosis.")
     return parser.parse_args()
 
 
@@ -267,6 +268,8 @@ def main() -> None:
             max_new_tokens=args.max_new_tokens_joint,
             max_length=args.max_length,
         )
+        if args.debug_generation:
+            print(f"[Raw generation {index}] {raw!r}", flush=True)
         parsed = extract_json_object(raw)
         predicted = extract_label(
             str(parsed.get("tumor_subtype", "")) if parsed else ""
