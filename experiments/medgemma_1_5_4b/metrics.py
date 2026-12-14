@@ -39,11 +39,12 @@ def extract_json_object(text: str) -> dict[str, Any] | None:
     value = re.sub(r"^" + fence + r"(?:json)?\s*", "", value, flags=re.IGNORECASE)
     value = re.sub(r"\s*" + fence + r"$", "", value)
     start = value.find("{")
-    end = value.rfind("}")
-    if start < 0 or end <= start:
+    if start < 0:
         return None
     try:
-        parsed = json.loads(value[start : end + 1])
+        # Parse the first complete object, ignoring any trailing commentary.
+        # Do not repair malformed JSON or recover a later nested dictionary.
+        parsed, _ = json.JSONDecoder().raw_decode(value[start:])
     except json.JSONDecodeError:
         return None
     return parsed if isinstance(parsed, dict) else None
