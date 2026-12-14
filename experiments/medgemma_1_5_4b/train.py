@@ -519,7 +519,6 @@ def main() -> None:
         dataloader_drop_last=False,
         eval_accumulation_steps=1,
         run_name=run_id,
-        save_safetensors=True,
     )
     trainer = ClassBalancedTrainer(
         model=model,
