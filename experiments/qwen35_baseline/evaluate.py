@@ -201,7 +201,8 @@ def main() -> None:
 
     require_drive_mount(args.drive_experiment_root)
     args.finetune_mode = validate_finetune_mode(args.finetune_mode)
-    run_id = args.run_id or build_run_id(args.finetune_mode, "dual_image_v1", args.seed, args.fold)
+    from dual_image_io import DEFAULT_RUN_TAG
+    run_id = args.run_id or build_run_id(args.finetune_mode, DEFAULT_RUN_TAG, args.seed, args.fold)
     local_run = args.local_run_root / run_id
     drive_run = args.drive_experiment_root / run_id
     require_drive_mount(drive_run)

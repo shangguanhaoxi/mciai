@@ -2,6 +2,7 @@ import json
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 from data_pipeline import LABELS, LABEL_TO_ID, build_task_examples, evidence_payload, gland_name, make_target
 from build_manifest import build_splits, load_json_records, norm_id
@@ -9,6 +10,31 @@ import pandas as pd
 
 
 class DataPipelineTests(unittest.TestCase):
+    def test_modality_identity_and_order(self):
+        from data_pipeline import make_messages
+        from dual_image_io import INPUT_PROTOCOL
+        self.assertEqual(INPUT_PROTOCOL, "dual_bmode_cdfi_clinical_v2")
+        bmode, cdfi = object(), object()
+        record = {"outpatient_text": "初诊测试文本", "subtype": "ACC",
+                  "report_text": "不应输入的参考报告", "slots": {"echo_level": "不应输入的证据"}}
+        with patch("dual_image_io.load_bmode", return_value=bmode):
+            for task in ("classify", "joint"):
+                messages = make_messages(record, cdfi, task)
+                self.assertEqual([m["role"] for m in messages], ["system", "user"])
+                self.assertIn("图像1为二维灰阶超声（B-mode）", messages[0]["content"])
+                self.assertIn("图像2为彩色多普勒血流成像（CDFI）", messages[0]["content"])
+                self.assertIn("门诊初诊信息为临床文本", messages[0]["content"])
+                content = messages[1]["content"]
+                self.assertEqual([x["type"] for x in content], ["text", "image", "text", "image", "text"])
+                self.assertIn("输入1", content[0]["text"])
+                self.assertIs(content[1]["image"], bmode)
+                self.assertIn("输入2", content[2]["text"])
+                self.assertIs(content[3]["image"], cdfi)
+                self.assertIn("输入3：门诊初诊信息", content[4]["text"])
+                self.assertIn(record["outpatient_text"], content[4]["text"])
+                self.assertNotIn(record["report_text"], str(messages))
+                self.assertNotIn(record["slots"]["echo_level"], str(messages))
+
     def test_five_class_mapping_is_explicit_and_stable(self):
         self.assertEqual([x["code"] for x in LABELS], ["ACC", "BCA", "MEC", "PA", "Warthin"])
         self.assertEqual(LABEL_TO_ID, {"ACC": 0, "BCA": 1, "MEC": 2, "PA": 3, "Warthin": 4})

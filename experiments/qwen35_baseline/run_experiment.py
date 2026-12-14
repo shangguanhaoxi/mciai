@@ -37,7 +37,7 @@ def parse_args() -> argparse.Namespace:
         "--finetune-mode", choices=FINETUNE_MODES, default="bf16_lora",
         help="bf16_lora：A100 推荐的非量化 BF16 LoRA；4bit_qlora：L4 推荐的 NF4 QLoRA。",
     )
-    parser.add_argument("--run-tag", type=str, default="v2", help="运行标识；冒烟测试请使用 smoke，避免与正式实验 Checkpoint 混用。")
+    parser.add_argument("--run-tag", type=str, default="dual_image_prompt_v2", help="运行标识；冒烟测试请使用 smoke，避免与正式实验 Checkpoint 混用。")
     parser.add_argument("--fold", type=int, default=0, help="运行单个 fold，范围 0-4。")
     parser.add_argument("--all-folds", action="store_true", help="依次运行五折交叉验证。")
     parser.add_argument("--epochs", type=float, default=3.0)
@@ -101,14 +101,14 @@ def ensure_model_local() -> None:
 
 
 def aggregate_cv(
-    seed: int, expected_case_count: int, run_tag: str = "v2", finetune_mode: str = "bf16_lora"
+    seed: int, expected_case_count: int, run_tag: str = "dual_image_prompt_v2", finetune_mode: str = "bf16_lora"
 ) -> Path:
     codes = [x["code"] for x in LABELS]
     class_frames = []
     joint_frames = []
     for fold in range(5):
         run_id = build_run_id(finetune_mode, run_tag, seed, fold)
-        evaluation = EXPERIMENT_ROOT / run_id / "evaluation"
+        evaluation = EXPERIMENT_ROOT / run_id / "evaluation_joint_gpu_v1"
         class_file = evaluation / "classification_predictions.csv"
         if not class_file.is_file():
             raise FileNotFoundError(f"五折汇总缺少测试结果：{class_file}")

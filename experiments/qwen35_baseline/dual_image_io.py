@@ -4,7 +4,8 @@ from functools import lru_cache
 import numpy as np
 from PIL import Image
 
-INPUT_PROTOCOL = "dual_bmode_cdfi_clinical_v1"
+INPUT_PROTOCOL = "dual_bmode_cdfi_clinical_v2"
+DEFAULT_RUN_TAG = "dual_image_prompt_v2"
 
 @lru_cache(maxsize=512)
 def _read_bmode(path):

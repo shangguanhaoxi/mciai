@@ -183,7 +183,8 @@ def main() -> None:
     if not args.manifest.is_file() or not args.splits.is_file():
         raise FileNotFoundError("Manifest 或 splits.json 不存在，请先运行 build_manifest.py。")
 
-    run_id = args.run_id or build_run_id(args.finetune_mode, "dual_image_v1", args.seed, args.fold)
+    from dual_image_io import DEFAULT_RUN_TAG
+    run_id = args.run_id or build_run_id(args.finetune_mode, DEFAULT_RUN_TAG, args.seed, args.fold)
     local_run = args.local_run_root / run_id
     drive_run = args.drive_experiment_root / run_id
     local_run.mkdir(parents=True, exist_ok=True)
@@ -193,6 +194,16 @@ def main() -> None:
     from dual_image_io import audit_images, INPUT_PROTOCOL
     if "dual_image" not in run_id:
         raise ValueError("Use a new run-id containing dual_image; do not reuse old checkpoints")
+    # Check before overwriting either local or Drive metadata.
+    for run_dir in (local_run, drive_run):
+        config_path = run_dir / "metadata" / "run_config.json"
+        if config_path.is_file():
+            saved = json.loads(config_path.read_text(encoding="utf-8"))
+            if saved.get("input_protocol") != INPUT_PROTOCOL:
+                raise RuntimeError("Input protocol mismatch: use a new run-id for prompt v2; preserve v1 results")
+        elif (any(run_dir.glob("checkpoint-*")) or (run_dir / "checkpoints").exists()
+              or (run_dir / "final_adapter").exists() or (run_dir / "latest_checkpoint.json").exists()):
+            raise RuntimeError("Existing artifacts without input protocol metadata; use a new run-id")
     train_records, val_records, test_records = load_fold_records(records, args.splits, args.fold)
     if args.max_train_examples > 0:
         train_records = train_records[: args.max_train_examples]

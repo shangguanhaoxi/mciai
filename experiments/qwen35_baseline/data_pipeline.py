@@ -33,16 +33,24 @@ LABEL_TO_ID = {item["code"]: item["id"] for item in LABELS}
 ID_TO_LABEL = {item["id"]: item["code"] for item in LABELS}
 GLAND_NAMES = {"PG": "腮腺", "SMG": "颌下腺"}
 
-SYSTEM_CLASSIFY = """你是唾液腺超声辅助分析模型。根据用户提供的门诊初诊信息、二维灰阶超声（B-mode）和彩色多普勒血流成像（CDFI），预测病理亚型。
-只允许从以下五个标签中选择一个，并且只输出标签代码，不输出解释或其他文字：
-ACC、BCA、MEC、PA、Warthin。
-不得将病理标签或病理结果作为输入；不得臆造图像中不可见的特征。"""
+# Shared modality contract for both classification and joint SFT.
+MODALITY_CONTEXT = """你是唾液腺超声辅助分析模型。用户提供同一病例的三种输入：
+1. 图像1为二维灰阶超声（B-mode），主要用于观察病灶回声、边界、形态、内部均匀性、囊性或无回声区、钙化或强回声及后方回声。
+2. 图像2为彩色多普勒血流成像（CDFI），主要用于观察病灶血流是否存在、血流分布及丰富程度与形态。两张图像属于同一病例，但不应假设像素级严格对齐。
+3. 门诊初诊信息为临床文本，包括患者病史、腺体部位及专科查体等已记录的信息，不是超声报告或病理结果。
+应区分各模态的证据来源。综合两张图像与门诊初诊信息进行病理亚型预测；不得将触诊体征当作超声征象，不得编造图像不可见的特征或临床未提供的信息。"""
 
-SYSTEM_JOINT = """你是唾液腺超声辅助分析模型。根据用户提供的门诊初诊信息、二维灰阶超声（B-mode）和彩色多普勒血流成像（CDFI），完成超声描述、病理亚型预测和影像证据摘要。
+SYSTEM_CLASSIFY = MODALITY_CONTEXT + """
+任务：预测病理亚型。
+只允许从以下五个标签中选择一个，并且只输出标签代码，不输出解释或其他文字：
+ACC、BCA、MEC、PA、Warthin。"""
+
+SYSTEM_JOINT = MODALITY_CONTEXT + """
+任务：完成超声描述、病理亚型预测和影像证据摘要。
 必须只输出一个合法JSON对象，不要使用Markdown代码围栏。JSON必须包含且仅包含以下三个键：
-1. ultrasound_report：中文超声影像描述，只描述图像能够支持的超声表现，不要把触诊信息写入超声报告。
-2. tumor_subtype：只能是ACC、BCA、MEC、PA、Warthin之一。
-3. evidence_summary：超声观察要点的结构化摘要，包含echo_level、boundary、shape、internal_homogeneity、cystic_anechoic、calcification_hyperechoic、posterior_echo、cdfi_flow。未提及的信息必须写“未提及”，不能推断为阴性。
+1. ultrasound_report：中文超声影像描述，只依据两张图像能够支持的超声表现，不写入门诊病史或触诊信息。
+2. tumor_subtype：综合两张超声图像和门诊初诊信息，预测ACC、BCA、MEC、PA、Warthin之一。
+3. evidence_summary：仅依据图像提取结构化超声观察要点，包含echo_level、boundary、shape、internal_homogeneity、cystic_anechoic、calcification_hyperechoic、posterior_echo、cdfi_flow。其中cdfi_flow包含present、distribution、richness_and_pattern，present使用true、false或null；无法判断时使用null，不能视为无血流。其他无法判断或未提及的字段写“未提及”，不能推断为阴性。
 evidence_summary是观察要点摘要，不是经过临床专家标注的病理因果解释。不得编造证据。"""
 
 def gland_name(code: str) -> str:
@@ -73,21 +81,21 @@ def evidence_payload(slots: dict[str, Any]) -> dict[str, Any]:
 def make_user_content(record: dict[str, Any], image: Image.Image, task: str) -> list[dict[str, Any]]:
     clinical = str(record.get("outpatient_text", "")).strip()
     if task == "classify":
-        instruction = "任务：判断肿瘤病理亚型，只输出一个类别代码。"
+        instruction = "任务：综合图像1、图像2和门诊初诊信息，判断肿瘤病理亚型，只输出一个类别代码。"
     elif task == "joint":
-        instruction = "任务：生成超声影像描述、五分类亚型判断和结构化影像证据摘要，严格遵循系统要求的JSON格式。"
+        instruction = "任务：依据图像1和图像2生成超声影像描述及结构化影像证据摘要；结合两张图像与门诊初诊信息进行五分类亚型判断。严格遵循系统要求的JSON格式。"
     else:
         raise ValueError(f"未知任务类型：{task}")
 
     text = (
-        f"门诊初诊信息：{clinical}\n"
+        f"输入3：门诊初诊信息（临床文本，非超声报告）：\n{clinical}\n"
         f"{instruction}"
     )
     from dual_image_io import load_bmode
     return [
-        {"type": "text", "text": "图像1：二维灰阶超声（B-mode）。"},
+        {"type": "text", "text": "输入1：图像1为二维灰阶超声（B-mode），用于观察病灶灰阶形态与回声特征。"},
         {"type": "image", "image": load_bmode(record)},
-        {"type": "text", "text": "图像2：彩色多普勒血流成像（CDFI）。"},
+        {"type": "text", "text": "输入2：图像2为彩色多普勒血流成像（CDFI），用于观察病灶血流特征。"},
         {"type": "image", "image": image},
         {"type": "text", "text": text},
     ]

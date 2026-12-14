@@ -1,5 +1,8 @@
 # Qwen3.5-9B 多模态 LoRA Baseline
 
+> **当前主协议（Prompt v2）**：`dual_bmode_cdfi_clinical_v2`，默认 run-tag `dual_image_prompt_v2`。输入按 B-mode 图像、CDFI 图像、门诊临床文本依次显式标注。灰阶形态/回声以 B-mode 为主，血流以 CDFI 为主；报告及证据摘要仅依据图像，病理分类综合全部输入。分类与联合 SFT 共用模态定义；评估仅联合生成。五类标签与输出 JSON 结构不变。旧 v1 Adapter/Checkpoint 不能用于 v2 续训或默认评估；旧实验可检出原 commit `4d9df652be2f93eee7ac8f6437ef6d4e0aadafe6` 复现。新实验使用独立 run-id，例如 `qwen35_bf16_lora_r64_dual_image_prompt_v2_seed42_fold0`。下方旧版示例与单图像说明仅为历史记录，以当前源码及本段为准。
+
+
 本目录提供一套可在 Google Colab A100 40GB 或 L4 24GB 上运行的多模态 SFT 实验流程。通过统一参数 --finetune-mode 切换 BF16 LoRA 和 4-bit QLoRA，共用 Manifest、患者级五折划分、数据管线、训练/评估逻辑及 Google Drive 自动持久化。
 
 ## 1. 数据核查结论
@@ -40,9 +43,9 @@
 
 模型输入：
 
-1. 门诊初诊自然语言文本。
-2. 腺体部位（PG/SMG，显式输入）。
-3. 对应病例的 CDFI 超声图像。
+1. 图像1：对应病例的二维灰阶超声 B-mode（.nrrd）。
+2. 图像2：对应病例的彩色多普勒 CDFI 图像。
+3. 门诊初诊自然语言文本（含腺体部位，不单独重复输入 PG/SMG）。
 
 模型训练包含两个任务：
 
@@ -300,7 +303,7 @@ evaluate.py 默认在评估结束后刷新并卸载 Drive。不要在训练/测�
 2. 医生标注的病理判断依据/因果解释监督。
 3. 医学知识 RAG。
 4. ROSE、OT 和图模块。
-5. 多图像、多帧或多 ROI 的病例级聚合。
+5. 多帧或多 ROI 的病例级聚合（当前已支持同病例 B-mode + CDFI 双图像输入）。
 
 本工程是第一阶段可运行的 Qwen3.5 多模态 SFT baseline，不应将其描述为已经实现完整 MCIAI 方法。
 
