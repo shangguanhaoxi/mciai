@@ -307,7 +307,7 @@ class MedGemmaCollator:
                 for item in features
             ], dim=0)
 
-        batch["pixel_values"] = torch.stack(
+        batch["pixel_values"] = torch.cat(
             [item["pixel_values"].to(dtype=torch.bfloat16) for item in features],
             dim=0,
         )
@@ -323,7 +323,7 @@ class MedGemmaCollator:
         elif any("token_type_ids" in item for item in features):
             raise RuntimeError("token_type_ids are inconsistently present within a batch.")
 
-        if batch["pixel_values"].shape[1] != 2:
+        if batch["pixel_values"].ndim != 4 or batch["pixel_values"].shape[0] != 2 * len(features):
             raise RuntimeError(
                 f"Expected two images per case in the batch, got {tuple(batch['pixel_values'].shape)}."
             )
