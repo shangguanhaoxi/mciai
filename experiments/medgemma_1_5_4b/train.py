@@ -356,6 +356,18 @@ def main() -> None:
             )
 
     processor_size = getattr(processor.image_processor, "size", None)
+    if processor_size is not None and not isinstance(processor_size, (dict, int, list, tuple)):
+        # Transformers SizeDict is not directly JSON serializable.
+        if hasattr(processor_size, "to_dict"):
+            processor_size = processor_size.to_dict()
+        else:
+            processor_size = {
+                key: int(value)
+                for key in ("height", "width", "shortest_edge", "longest_edge", "max_height", "max_width")
+                if (value := getattr(processor_size, key, None)) is not None
+            }
+        if not processor_size:
+            raise RuntimeError("Could not serialize image processor size.")
     protocol_config = {
         "model_id": MODEL_ID,
         "model_type": getattr(model.config, "model_type", None),
