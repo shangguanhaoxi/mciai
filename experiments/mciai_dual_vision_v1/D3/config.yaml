@@ -1,0 +1,31 @@
+group: D3
+fold: 0
+seed: 42
+data_root: /content/drive/MyDrive/data
+model_dir: Qwen3.5-9B
+manifest: experiments/qwen35_baseline/data_manifest/manifest.csv
+splits: experiments/qwen35_baseline/data_manifest/splits.json
+output_root: experiments/mciai_dual_vision_v1/v1
+label_order: [ACC, BCA, MEC, PA, Warthin]
+lora:
+  block_ids: [15,16,17,18,19,20,21,22,23,24,25,26]
+  modules: [attn.qkv, attn.proj]
+  rank: 8
+  alpha: 16
+  dropout: 0.05
+train:
+  epochs: 30
+  micro_batch_exams: 4
+  grad_accumulation: 4
+  lr_heads: 0.001
+  lr_lora: 0.0001
+  weight_decay: 0.01
+  warmup_ratio: 0.10
+  grad_clip_norm: 1.0
+  precision: bf16
+  random_augmentation: false
+  gradient_checkpointing: true
+reports: 超声报告文字版本-Gemini/ultrasound_cot_clean_392_v3.json
+loss:
+  lambda_mask: 0.5
+  lambda_report: 0.5
