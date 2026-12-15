@@ -218,7 +218,6 @@ def main():
             atomic_save(delta_state(model),out/'smoke_delta.pt')
             load_delta(model,torch.load(out/'smoke_delta.pt',weights_only=True,map_location='cpu'))
             with torch.no_grad():torch.testing.assert_close(before,model(x[:1].to(device)).softmax(-1),rtol=0,atol=0)
-            write_json(dict(status='completed',loss=sum_loss/len(df),peak_gpu_bytes=torch.cuda.max_memory_allocated(),updates=updates),out/'status.json')
             # Verify label-independent classification and finite all-invalid auxiliary losses.
             with torch.no_grad():
                 logits,ml,rl=forward_all(model,x[:1].to(device),group)
@@ -229,6 +228,7 @@ def main():
                         if k.endswith('_valid'):invalid[k].zero_()
                     for loss in auxiliary_losses(ml,rl,invalid,torch.tensor([0]),rw,device):
                         if loss is not None:assert torch.isfinite(loss) and loss.item()==0
+            write_json(dict(status='completed',loss=sum_loss/len(df),peak_gpu_bytes=torch.cuda.max_memory_allocated(),updates=updates),out/'status.json')
             print(group+' smoke passed',flush=True);return
         val,_=predict(model,xv,parts['validation'],batch,device,group)
         m=metrics(patient_predictions(val));score=(m['macro_f1'],-m['nll'])
