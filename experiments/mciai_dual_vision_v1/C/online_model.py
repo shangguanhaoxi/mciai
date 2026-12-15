@@ -20,11 +20,14 @@ class LoRALinear(nn.Module):
         nn.init.kaiming_uniform_(self.lora_A,a=5**0.5)
         self.dropout=nn.Dropout(dropout)
         self.scale=alpha/rank
+        self.enabled=True
 
     def forward(self,x):
         # Preserve the base BF16 computation. Adapter parameters and low-rank
         # computation use FP32 for stable updates; cast residual to base dtype.
         y=self.base(x)
+        if not self.enabled:
+            return y
         delta=F.linear(F.linear(self.dropout(x.float()),self.lora_A),self.lora_B)
         return y+(delta*self.scale).to(y.dtype)
 
@@ -75,8 +78,8 @@ class OnlineModel(nn.Module):
     def one_image(self,p):
         grid=torch.tensor([[1,16,16]],device=p.device,dtype=torch.long)
         captured=[]
-        # Abort after the final block: patch merger is not part of the task.
-        # Keep the native positional embeddings and attention path untouched.
+        # Capture pre-merger features without changing native positions or
+        # attention. The downstream merger output is discarded.
         hook=self.vision.blocks[26].register_forward_hook(lambda m,i,o:captured.append(o))
         try:
             self.vision(p,grid_thw=grid)
