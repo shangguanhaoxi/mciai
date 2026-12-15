@@ -13,6 +13,7 @@ from data_pipeline import load_data, images, sha, LABELS
 from metrics import PCOLS, decorate, patient_predictions, metrics, threshold
 from run import atomic_save, write_json, seed_all, rng_state, restore_rng
 from online_model import build_model, pixels, delta_state, load_delta, check_pair_order, LoRALinear
+from auxiliary import switches, install_heads, forward_all, prepare_aux, report_weights, auxiliary_losses, auxiliary_metrics
 
 def prepare(df,root,processor):
     chunks=[]
@@ -26,12 +27,18 @@ def prepare(df,root,processor):
     return torch.stack(chunks)
 
 @torch.no_grad()
-def predict(model,x,df,batch,device):
+def predict(model,x,df,batch,device,group='C',aux=None):
     model.eval()
-    p=torch.cat([model(v.to(device)).float().softmax(-1).cpu() for v in x.split(batch)]).numpy()
+    probs=[]; masks=[]; reports=[]
+    for v in x.split(batch):
+        logits,m,r=forward_all(model,v.to(device),group)
+        probs.append(logits.float().softmax(-1).cpu())
+        if m is not None:masks.append(m.cpu())
+        if r is not None:reports.append(r.cpu())
+    p=torch.cat(probs).numpy()
     ret=df[['case_id','patient_id','label_id']].copy()
     ret[PCOLS]=p
-    return decorate(ret)
+    return decorate(ret), (auxiliary_metrics(torch.cat(masks) if masks else None,torch.cat(reports) if reports else None,aux) if aux is not None else [])
 
 def optimizer_for(model,cfg):
     groups={}
@@ -81,13 +88,16 @@ def main():
     p.add_argument('--resume',action='store_true')
     args=p.parse_args()
     c=yaml.safe_load(args.config.read_text());t=c['train']
-    assert c['group']=='C' and c['fold']==0 and c['label_order']==LABELS
+    group=c['group']; assert group in ('C','D1','D2','D3') and c['fold']==0 and c['label_order']==LABELS
+    use_m,use_r=switches(group)
+    report_path=None
     assert t['precision']=='bf16' and not t['random_augmentation']
     assert torch.cuda.is_available() and torch.cuda.is_bf16_supported()
     device=torch.device('cuda')
     root=args.data_root or Path(c['data_root'])
     model_dir=root/c['model_dir']
-    run_dir=root/c['output_root']/'C'/'fold_0'/f"seed_{c['seed']}"
+    run_dir=root/c['output_root']/group/'fold_0'/f"seed_{c['seed']}"
+    if use_r:report_path=root/c['reports']
     smoke=args.mode=='smoke'
     out=run_dir/'smoke' if smoke else run_dir
     out.mkdir(parents=True,exist_ok=True)
@@ -104,8 +114,13 @@ def main():
             case=row.case_id
             for f in (case+'.nrrd','CDFI_224.png'):
                 hashes['images/'+case+'/'+f]=sha(root/'重新标注_按编号整理'/case/f)
+    if use_m:
+        for df in parts.values():
+            for case in df.case_id:
+                f=case+'.seg.nrrd'; hashes['masks/'+case+'/'+f]=sha(root/'重新标注_按编号整理'/case/f)
+    if use_r:hashes['reports']=sha(report_path)
     parent=Path(__file__).resolve().parents[1]
-    sources=[Path(__file__).resolve(),Path(__file__).with_name('online_model.py')]+[parent/f for f in ('run.py','model.py','vision_encoder.py','data_pipeline.py','metrics.py')]
+    sources=[Path(__file__).resolve(),Path(__file__).with_name('online_model.py'),Path(__file__).with_name('auxiliary.py')]+[parent/f for f in ('run.py','model.py','vision_encoder.py','data_pipeline.py','metrics.py')]
     code={str(f.relative_to(parent)):sha(f) for f in sources}
     shard_names=set(json.loads((model_dir/'model.safetensors.index.json').read_text())['weight_map'].values())
     shards={s:[(model_dir/s).stat().st_size,(model_dir/s).stat().st_mtime_ns] for s in sorted(shard_names)}
@@ -117,6 +132,12 @@ def main():
     (out/'config.yaml').write_text(yaml.safe_dump(c,sort_keys=False))
     seed_all(c['seed'])
     model,processor=build_model(model_dir,device,c)
+    install_heads(model,group,c['seed'])
+    aux=prepare_aux(parts,root,processor,group,report_path,out)
+    rw=report_weights(aux['train']) if use_r else None
+    if rw is not None:
+        weights,enabled=rw
+        write_json(dict(weights=weights.tolist(),enabled=enabled.tolist()),out/'report_weights.json')
     trainable={n:p.numel() for n,p in model.named_parameters() if p.requires_grad}
     write_json(dict(**env,targets=model.targets,trainable=trainable),out/'environment.json')
     print('LoRA targets:',model.targets,flush=True)
@@ -129,8 +150,9 @@ def main():
         assert ck['fingerprint']==fingerprint and ck['epoch']==t['epochs'],'Training not complete'
         load_delta(model,ck['best_state'])
         atomic_save(dict(delta=ck['best_state'],epoch=ck['best_epoch'],fingerprint=fingerprint),out/'best.pt')
-        val=predict(model,prepare(parts['validation'],root,processor),parts['validation'],batch,device)
-        test=predict(model,prepare(parts['test'],root,processor),parts['test'],batch,device)
+        val,va=predict(model,prepare(parts['validation'],root,processor),parts['validation'],batch,device,group,aux.get('validation'))
+        test,ta=predict(model,prepare(parts['test'],root,processor),parts['test'],batch,device,group,aux.get('test'))
+        if use_m or use_r:pd.DataFrame([dict(split='validation',**x) for x in va]+[dict(split='test',**x) for x in ta]).to_csv(out/'aux_metrics.csv',index=False,na_rep='NA')
         vp=patient_predictions(val);tp=patient_predictions(test);cut=threshold(vp)
         for name,df in [('val_predictions',val),('test_predictions',test),('val_patient',vp),('test_patient',tp)]:
             df=df.assign(fold=0,seed=c['seed'],threshold=cut,malignant_decision=df.malignant_score>cut)
@@ -162,14 +184,18 @@ def main():
     for epoch in range(start,epochs):
         begin=time.monotonic();model.train();torch.cuda.reset_peak_memory_stats()
         order=torch.randperm(len(df),generator=torch.Generator().manual_seed(c['seed']+epoch))
-        sum_loss=0.
+        sum_loss=0.;sum_cls=0.;sum_m=0.;sum_r=0.
         for step,window in enumerate(order.split(batch*accum),1):
             opt.zero_grad(set_to_none=True)
             for idx in window.split(batch):
-                logits=model(x[idx].to(device))
-                loss=(F.cross_entropy(logits.float(),y[idx].to(device),reduction='none')*w[idx].to(device)).sum()
+                logits,mask,report=forward_all(model,x[idx].to(device),group)
+                cls=(F.cross_entropy(logits.float(),y[idx].to(device),reduction='none')*w[idx].to(device)).sum()
+                lm,lrp=auxiliary_losses(mask,report,aux.get('train',{}),idx,rw,device)
+                loss=cls
+                if lm is not None:loss=loss+c['loss']['lambda_mask']*lm*len(idx);sum_m+=lm.item()*len(idx)
+                if lrp is not None:loss=loss+c['loss']['lambda_report']*lrp*len(idx);sum_r+=lrp.item()*len(idx)
                 if not torch.isfinite(loss):raise RuntimeError('Nonfinite loss')
-                (loss/len(window)).backward();sum_loss+=loss.item()
+                (loss/len(window)).backward();sum_loss+=loss.item();sum_cls+=cls.item()
             for name,param in model.named_parameters():
                 if param.requires_grad:
                     if param.grad is None or not torch.isfinite(param.grad).all():raise RuntimeError('Missing or invalid gradient: '+name)
@@ -178,6 +204,10 @@ def main():
                 for name,param in model.named_parameters():
                     if 'lora_' in name and not torch.any(param.grad!=0):
                         raise RuntimeError('LoRA gradient remained zero: '+name)
+                if use_m and not torch.any(model.head.mask_head.weight.grad!=0):raise RuntimeError('Mask head gradient zero')
+                if use_r:
+                    for module in (model.head.report_bmode,model.head.report_cdfi):
+                        if not torch.any(module.weight.grad!=0):raise RuntimeError('Report head gradient zero; check valid smoke labels')
             torch.nn.utils.clip_grad_norm_([p for p in model.parameters() if p.requires_grad],t['grad_clip_norm'],error_if_nonfinite=True)
             opt.step();sched.step()
             if step==1 or step%5==0 or step==updates:
@@ -189,12 +219,22 @@ def main():
             load_delta(model,torch.load(out/'smoke_delta.pt',weights_only=True,map_location='cpu'))
             with torch.no_grad():torch.testing.assert_close(before,model(x[:1].to(device)).softmax(-1),rtol=0,atol=0)
             write_json(dict(status='completed',loss=sum_loss/len(df),peak_gpu_bytes=torch.cuda.max_memory_allocated(),updates=updates),out/'status.json')
-            print('C smoke passed',flush=True);return
-        val=predict(model,xv,parts['validation'],batch,device)
+            # Verify label-independent classification and finite all-invalid auxiliary losses.
+            with torch.no_grad():
+                logits,ml,rl=forward_all(model,x[:1].to(device),group)
+                torch.testing.assert_close(logits,model(x[:1].to(device)),rtol=0,atol=0)
+                if use_m or use_r:
+                    invalid={k:v[:1].clone() for k,v in aux['train'].items()}
+                    for k in invalid:
+                        if k.endswith('_valid'):invalid[k].zero_()
+                    for loss in auxiliary_losses(ml,rl,invalid,torch.tensor([0]),rw,device):
+                        if loss is not None:assert torch.isfinite(loss) and loss.item()==0
+            print(group+' smoke passed',flush=True);return
+        val,_=predict(model,xv,parts['validation'],batch,device,group)
         m=metrics(patient_predictions(val));score=(m['macro_f1'],-m['nll'])
         state=delta_state(model)
         if score>best:best=score;best_state=state;best_epoch=epoch+1
-        record=dict(epoch=epoch+1,loss=sum_loss/len(df),val_macro_f1=m['macro_f1'],val_nll=m['nll'],lr_heads=t['lr_heads']*lr(sched.last_epoch),lr_lora=t['lr_lora']*lr(sched.last_epoch),seconds=time.monotonic()-begin,peak_gpu_bytes=torch.cuda.max_memory_allocated())
+        record=dict(epoch=epoch+1,loss=sum_loss/len(df),cls_loss=sum_cls/len(df),mask_loss=sum_m/len(df) if use_m else None,report_loss=sum_r/len(df) if use_r else None,val_macro_f1=m['macro_f1'],val_nll=m['nll'],lr_heads=t['lr_heads']*lr(sched.last_epoch),lr_lora=t['lr_lora']*lr(sched.last_epoch),seconds=time.monotonic()-begin,peak_gpu_bytes=torch.cuda.max_memory_allocated())
         history.append(record)
         atomic_save(dict(delta=state,optimizer=opt.state_dict(),scheduler=sched.state_dict(),epoch=epoch+1,best=best,best_state=best_state,best_epoch=best_epoch,history=history,rng=rng_state(),fingerprint=fingerprint),out/'last.pt')
         atomic_save(dict(delta=best_state,epoch=best_epoch,fingerprint=fingerprint),out/'best.pt')
