@@ -22,8 +22,10 @@ def install_heads(model,group,seed):
     m,r=switches(group)
     # Do not perturb shared RNG streams or common initialization.
     with torch.random.fork_rng(devices=[]):
-        torch.manual_seed(seed+1000)
+        # Seed only CPU generator; preserve CUDA LoRA dropout RNG.
+        torch.random.default_generator.manual_seed(seed+1000)
         if m:model.head.mask_head=nn.Linear(128,1).to(next(model.parameters()).device)
+        torch.random.default_generator.manual_seed(seed+2000)
         if r:
             model.head.report_bmode=nn.Linear(128,3).to(next(model.parameters()).device)
             model.head.report_cdfi=nn.Linear(128,1).to(next(model.parameters()).device)
