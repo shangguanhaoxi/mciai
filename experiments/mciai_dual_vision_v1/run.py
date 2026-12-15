@@ -8,7 +8,7 @@ import yaml
 import transformers
 import SimpleITK as sitk
 from data_pipeline import load_data,images,sha,LABELS
-from vision_encoder import load_vision,check_processor,encode
+from vision_encoder import load_vision,check_processor,check_pair_order,encode
 from model import DualVisionHead
 from metrics import PCOLS,decorate,patient_predictions,metrics,threshold
 
@@ -54,10 +54,11 @@ def extract(parts,root,model_dir,out,fingerprint,device,batch,smoke):
             for row in rows[i:i+batch]:
                 b,c,_=images(row,root); ims.extend([b,c])
             z=encode(vision,processor,ims,device).reshape(-1,2,256,1152)
-            # On the first pair, independently encode both images to check ordering.
+            # Check exact processor ordering and repeat single-image encoding.
             if i==0:
+                check_pair_order(processor,ims)
                 separate=torch.cat([encode(vision,processor,[im],device) for im in ims[:2]])
-                torch.testing.assert_close(z[0].float(),separate.float(),rtol=.04,atol=.06)
+                torch.testing.assert_close(z[0].float(),separate.float(),rtol=0,atol=0)
             chunks.append(z)
             if i%(batch*10)==0: print(f'Extract {split}: {min(i+batch,len(rows))}/{len(rows)}',flush=True)
         cache[split]=dict(ids=[r.case_id for r in rows],tokens=torch.cat(chunks))
@@ -92,7 +93,7 @@ def main():
     assert t['precision']=='bf16' and not t['random_augmentation']
     root=args.data_root or Path(c['data_root'])
     model_dir=root/c['model_dir']; out=root/c['output_root']/'A_prime'/'fold_0'/f"seed_{c['seed']}"
-    if args.mode=='smoke': out=out/'smoke'
+    if args.mode=='smoke': out=out/'smoke_single_image_v2'
     out.mkdir(parents=True,exist_ok=True)
     assert torch.cuda.is_available() and torch.cuda.is_bf16_supported(),'BF16 CUDA GPU required'
     device=torch.device('cuda')
