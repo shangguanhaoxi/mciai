@@ -50,7 +50,7 @@ def check_processor(processor):
     assert torch.equal(restore(ranks[:,None]).flatten(),torch.arange(256)), 'Patch order differs from expected block order'
 
 @torch.no_grad()
-def encode(model,processor,images,device):
+def _encode_batch(model,processor,images,device):
     b=processor(images=images,return_tensors='pt')
     grid=b['image_grid_thw']
     assert grid.tolist()==[[1,16,16]]*len(images),grid
@@ -66,3 +66,16 @@ def encode(model,processor,images,device):
     z=torch.stack([restore(t) for t in z.split(256)])
     if not torch.isfinite(z).all(): raise RuntimeError('Nonfinite vision tokens')
     return z.cpu()
+
+@torch.no_grad()
+def encode(model,processor,images,device):
+    # Frozen A-prime extraction: identical single-image forward shape for
+    # every image, regardless of extraction chunk size or inference mode.
+    return torch.cat([_encode_batch(model,processor,[im],device) for im in images],dim=0)
+
+def check_pair_order(processor,images):
+    batch=processor(images=images,return_tensors='pt')
+    assert batch['image_grid_thw'].tolist()==[[1,16,16]]*len(images)
+    for i,im in enumerate(images):
+        one=processor(images=[im],return_tensors='pt')
+        torch.testing.assert_close(batch['pixel_values'][i*256:(i+1)*256],one['pixel_values'],rtol=0,atol=0)
