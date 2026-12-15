@@ -1,0 +1,10 @@
+transformers==5.27.0
+peft==0.22.0
+accelerate>=1.10,<2
+safetensors>=0.5.3
+SimpleITK>=2.4,<3
+numpy>=1.26,<3
+pandas>=2.2,<4
+Pillow>=11
+scikit-learn>=1.5,<2
+PyYAML>=6,<7
