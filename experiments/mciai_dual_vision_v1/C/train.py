@@ -12,7 +12,7 @@ import yaml
 from data_pipeline import load_data, images, sha, LABELS
 from metrics import PCOLS, decorate, patient_predictions, metrics, threshold
 from run import atomic_save, write_json, seed_all, rng_state, restore_rng
-from online_model import build_model, pixels, delta_state, load_delta, check_pair_order
+from online_model import build_model, pixels, delta_state, load_delta, check_pair_order, LoRALinear
 
 def prepare(df,root,processor):
     chunks=[]
@@ -43,23 +43,35 @@ def optimizer_for(model,cfg):
     return torch.optim.AdamW([dict(params=v,lr=k[0],weight_decay=k[1]) for k,v in groups.items()])
 
 def initial_check(model,x,parts,out,root,device):
-    # The A-prime cache is optional and only used to verify the initial
-    # zero-residual LoRA encoder, never as input to C training.
-    path=out.parent.parent.parent/'A_prime'/'fold_0'/out.name/'frozen_tokens.pt'
-    if out.name=='smoke': path=out.parent.parent.parent.parent/'A_prime'/'fold_0'/out.parent.name/'frozen_tokens.pt'
+    # Strict comparison against the base on the same GPU and same forward shape.
     model.eval()
+    adapters=[m for m in model.modules() if isinstance(m,LoRALinear)]
+    assert len(adapters)==24 and all(torch.count_nonzero(m.lora_B)==0 for m in adapters)
     with torch.no_grad():
         z=model.tokens(x[:1].to(device)).cpu()
-    if not torch.isfinite(z).all():raise RuntimeError('Invalid initial tokens')
+        try:
+            for m in adapters:m.enabled=False
+            ref=model.tokens(x[:1].to(device)).cpu()
+        finally:
+            for m in adapters:m.enabled=True
+    assert torch.isfinite(z).all()
+    torch.testing.assert_close(z.float(),ref.float(),rtol=0,atol=0)
+    print('Zero-initialized LoRA exactly matches disabled adapters on this device',flush=True)
+    # Historical A-prime cache is an optional numerical diagnostic only:
+    # hardware/library changes may prevent bitwise equality across runtimes.
+    run_dir=out.parent if out.name=='smoke' else out
+    path=run_dir.parent.parent.parent/'A_prime'/'fold_0'/run_dir.name/'frozen_tokens.pt'
     if path.is_file():
         cache=torch.load(path,map_location='cpu',weights_only=True)
         assert cache['train']['ids']==parts['train'].case_id.tolist()
         ref=cache['train']['tokens'][:1].float()
-        torch.testing.assert_close(z.float(),ref,rtol=0,atol=0)
-        print('Zero-initialized LoRA matches A-prime frozen tokens exactly',flush=True)
+        rel=float((z.float()-ref).norm()/ref.norm().clamp_min(1e-12))
+        cos=float(F.cosine_similarity(z.float().flatten(),ref.flatten(),dim=0))
+        write_json(dict(relative_l2=rel,cosine=cos,exact=bool(torch.equal(z.float(),ref))),out/'initial_A_prime_comparison.json')
+        print(f'A-prime cache diagnostic: relative_l2={rel:.6g}, cosine={cos:.8f}',flush=True)
         del cache
     else:
-        print('A-prime token cache not found; initial cross-run check skipped',flush=True)
+        print('A-prime cache not found; historical comparison skipped',flush=True)
 
 def main():
     p=argparse.ArgumentParser()
