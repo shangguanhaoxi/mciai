@@ -1,0 +1,19 @@
+group: A_prime
+fold: 0
+seed: 42
+data_root: /content/drive/MyDrive/data
+model_dir: Qwen3.5-9B
+manifest: experiments/qwen35_baseline/data_manifest/manifest.csv
+splits: experiments/qwen35_baseline/data_manifest/splits.json
+output_root: experiments/mciai_dual_vision_v1/v1
+label_order: [ACC, BCA, MEC, PA, Warthin]
+train:
+  epochs: 30
+  micro_batch_exams: 4
+  grad_accumulation: 4
+  lr_heads: 0.001
+  weight_decay: 0.01
+  warmup_ratio: 0.10
+  grad_clip_norm: 1.0
+  precision: bf16
+  random_augmentation: false
