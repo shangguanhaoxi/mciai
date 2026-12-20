@@ -21,6 +21,15 @@ class CandidatePositionTests(unittest.TestCase):
         self.assertEqual(score_layout(4, ((7, 8, 9), (3,))), (((3, 4, 5), (3,)), ((0, 1, 2), (3,)),
                                                                ((7, 8, 9), (3,))))
 
+    def test_five_candidates_with_mixed_prefix_lengths(self):
+        ids = ((7,), (8, 9), (10,), (11, 12, 13), (14,))
+        positions, indexes, targets = score_layout(4, ids)
+        self.assertEqual(positions, ((3,), (3, 4), (3,), (3, 4, 5), (3,)))
+        self.assertEqual(indexes, ((0,), (1, 2), (3,), (4, 5, 6), (7,)))
+        self.assertEqual(targets, ids)
+        all_single = tuple((n,) for n in (7, 8, 9, 10, 11))
+        self.assertEqual(score_layout(4, all_single), (((3,),), ((0,),) * 5, all_single))
+
     def test_image_token_runs_never_merge_slots(self):
         masks = image_token_runs([11, 9, 9, 12, 9, 13], 9, 2)
         self.assertEqual([run.tolist() for run in masks], [[1, 2], [4]])
@@ -54,11 +63,12 @@ class CoreTensorTests(unittest.TestCase):
         torch.manual_seed(7)
         head = torch.nn.Linear(4, 31, bias=True).to(torch.bfloat16)
         hidden = torch.randn(3, 4, 4).to(torch.bfloat16)
-        indexes, targets = ((0, 1, 2), (3,)), ((10, 30, 4), (29,))
+        indexes, targets = ((0, 1, 2), (3,), (0,), (2,), (1, 3)), ((10, 30, 4), (29,), (7,), (1,), (9, 2))
         with torch.inference_mode():
             got = project_fp32(torch, torch.nn.Identity(), head, hidden, indexes, targets, 7)
             p = F.linear(hidden.float(), head.weight.float(), head.bias.float()).log_softmax(-1)
-            expect = torch.stack((p[:, 0, 10] + p[:, 1, 30] + p[:, 2, 4], p[:, 3, 29]), dim=1).numpy()
+            expect = torch.stack((p[:, 0, 10] + p[:, 1, 30] + p[:, 2, 4], p[:, 3, 29], p[:, 0, 7],
+                                  p[:, 2, 1], p[:, 1, 9] + p[:, 3, 2]), dim=1).numpy()
         np.testing.assert_allclose(got, expect, rtol=0.0, atol=2e-6)
 
 

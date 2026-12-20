@@ -6,12 +6,15 @@ import unittest
 
 import numpy as np
 
+from mechanism_metrics import FIVE_LABELS
+
 from mechanism_followups import (
     OBJECTIVE_COLUMNS,
     make_residual_patch,
     read_sign_annotations,
     run_activation_patching,
     run_objective_signs,
+    summarize_activation_rows,
 )
 
 
@@ -95,6 +98,47 @@ class FollowupTests(unittest.TestCase):
         self.assertEqual(summaries[1]["delta_auroc"], 1.0)
         self.assertEqual(summaries[1]["mean_bca_delta"], 3.0)
 
+    def test_five_class_activation_all_glands_and_pooled_without_extra_forward(self):
+        class Runtime:
+            candidates = FIVE_LABELS
+            layers = [None] * 32
+            calls = 0
+
+            def run_case(self, c, *, capture, intervention=None):
+                self.calls += 1
+                # Clean outputs tie; patched outputs separate the fabricated truth.
+                scores = np.zeros(len(FIVE_LABELS))
+                if intervention is not None:
+                    scores[FIVE_LABELS.index(c.subtype)] = 3.0
+                return SimpleNamespace(scores=scores,
+                                       states=np.zeros((32, 2)) if capture else None)
+
+        runtime = Runtime()
+        cohorts = {"validation": [case("v-" + label, label) for label in FIVE_LABELS[:2]],
+                   "test": [case("t-" + label, label) for label in FIVE_LABELS[2:]]}
+        all_rows = []
+        for split, cohort in cohorts.items():
+            for c in cohort:
+                c.gland, c.target = "SMG", False  # Must still be included.
+            rows, summary = run_activation_patching(
+                runtime, cohort, split=split, layers=(24,), lambdas=(0, 0.5))
+            self.assertEqual({row["split"] for row in rows}, {split})
+            self.assertEqual({row["gland"] for row in rows}, {"SMG"})
+            self.assertEqual({r["label"] for r in summary}, {*FIVE_LABELS, "macro"})
+            self.assertEqual(rows[0]["prediction"], "TIE")
+            self.assertAlmostEqual(rows[1]["acc_ovr_margin"],
+                                   float(rows[1]["acc_logprob"] - np.log(4.0))
+                                   if rows[1]["truth"] == "ACC" else
+                                   -float(np.log(3.0 + np.exp(3.0))))
+            all_rows.extend(rows)
+        self.assertEqual(runtime.calls, 2 * len(FIVE_LABELS))
+        pooled = summarize_activation_rows(all_rows, FIVE_LABELS, split="pooled_exploratory")
+        row = next(r for r in pooled if r["label"] == "macro" and r["weight"] == 0.5)
+        self.assertEqual(runtime.calls, 2 * len(FIVE_LABELS))
+        self.assertEqual((row["cases"], row["split"], row["auroc"], row["recall"]),
+                         (5, "pooled_exploratory", 1.0, 1.0))
+        self.assertEqual(row["delta_auroc"], 0.5)
+
     def write_csv(self, directory, rows):
         path = Path(directory) / "signs.csv"
         with path.open("w") as handle:
@@ -141,6 +185,49 @@ class FollowupTests(unittest.TestCase):
             self.assertEqual(len(runtime.calls), 4)
             self.assertEqual(stats[0]["unsupported"], 3)
             self.assertIsNone(stats[0]["accuracy"])
+
+    def test_objective_checks_actual_split_and_pools_without_reinferring(self):
+        class Runtime:
+            protocol = "dual-v1"
+            calls = 0
+
+            def run_messages(self, messages, candidates, *, modalities):
+                self.calls += 1
+                item, prompt = messages[1]["content"]
+                direction = 1.0 if item["image"] == "v" else -1.0
+                direction *= 1.0 if "A=是" in prompt["text"] else -1.0
+                return SimpleNamespace(margin=direction)
+
+        cases = [case("v"), case("t")]
+        mapping = {"v": "validation", "t": "test"}
+        rows = [
+            ("v", "validation", "color_flow_present", "true", "assessable", "1"),
+            ("t", "test", "color_flow_present", "true", "assessable", "0"),
+        ]
+        with TemporaryDirectory() as d:
+            path = self.write_csv(d, rows)
+            runtime = Runtime()
+            values, summary = run_objective_signs(
+                runtime, cases, path, split_by_case=mapping, pooled=True,
+                image_loader=lambda c, _m: c.case_id)
+            self.assertEqual(runtime.calls, 4)
+            self.assertEqual({row["split"] for row in values}, set(mapping.values()))
+            by_split = {row["split"]: row for row in summary}
+            self.assertIsNone(by_split["validation"]["auroc"])
+            self.assertIsNone(by_split["test"]["auroc"])
+            self.assertEqual(by_split["pooled_exploratory"]["auroc"], 1.0)
+            values, _ = run_objective_signs(
+                runtime, cases, path, split_by_case=mapping, selected_splits=("test",),
+                image_loader=lambda c, _m: c.case_id)
+            self.assertEqual([row["case_id"] for row in values], ["t"])
+            self.assertEqual(runtime.calls, 6)
+            # The nonselected row is not trusted blindly or mislabeled.
+            path = self.write_csv(d, [
+                ("v", "test", "color_flow_present", "true", "assessable", "1"), rows[1],
+            ])
+            with self.assertRaisesRegex(ValueError, "matching split"):
+                run_objective_signs(runtime, cases, path, split_by_case=mapping,
+                                    selected_splits=("test",))
 
     def test_objective_rejects_unverified_and_non_heldout_rows(self):
         with TemporaryDirectory() as d:

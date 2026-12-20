@@ -228,9 +228,10 @@ def summarize_dose(rows):
     return out
 
 
-def write_dose_svg(path, rows):
-    panels = (("endpoint_auroc", "BCA vs PA AUROC"), ("mean_bca_margin", "Mean BCA margin"),
-              ("mean_pa_margin", "Mean PA margin"))
+def write_dose_svg(path, rows, *, panels=None):
+    if panels is None:
+        panels = (("endpoint_auroc", "BCA vs PA AUROC"), ("mean_bca_margin", "Mean BCA margin"),
+                  ("mean_pa_margin", "Mean PA margin"))
     palette = ("#1d4ed8", "#058660", "#c44216", "#8b3aa2", "#5e666d", "#c20f68")
     grouped = defaultdict(list)
     for row in rows:
@@ -243,9 +244,10 @@ def write_dose_svg(path, rows):
         for pi, (field, title) in enumerate(panels):
             left, top = 50 + pi * 318, 44 + mi * 294
             width, height = 255, 195
-            vals = [row[field] for _, values in series for row in values]
-            lo, hi = (0.0, 1.0) if pi == 0 else (min(vals), max(vals))
-            pad = (hi - lo or 1.0) * 0.07 if pi else 0.0
+            vals = [row[field] for _, values in series for row in values if row[field] is not None]
+            unit_range = field.endswith("auroc") or field.endswith("attention_mass")
+            lo, hi = (0.0, 1.0) if unit_range or not vals else (min(vals), max(vals))
+            pad = 0.0 if unit_range else (hi - lo or 1.0) * 0.07
             if lo == hi:
                 pad = 0.07
             lo, hi = lo - pad, hi + pad
@@ -263,6 +265,7 @@ def write_dose_svg(path, rows):
             svg.append(f'<line x1="{px(1):g}" x2="{px(1):g}" y1="{top}" y2="{top+height}" stroke="#95a4ba" stroke-dasharray="4 4"/>')
             for i, (key, values) in enumerate(series):
                 color = palette[i % len(palette)]
+                values = [row for row in values if row[field] is not None]
                 points = " ".join(f'{px(row["gamma"]):g},{py(row[field]):g}' for row in sorted(values, key=lambda r: r["gamma"]))
                 svg.append(f'<polyline points="{points}" fill="none" stroke="{color}" stroke-width="1.8"/>')
                 for row in values:
@@ -275,42 +278,107 @@ def write_dose_svg(path, rows):
     Path(path).write_text("\n".join(svg), encoding="utf-8")
 
 
-def run_attention(runtime, test, args, output):
-    """Full E3 paired scan; call once per frozen dual-input checkpoint."""
+
+def summarize_five_dose(rows, labels, split):
+    """Summarize five-candidate scores versus paired same-eager controls."""
+    from mechanism_metrics import class_margins, class_summary
+
+    buckets = defaultdict(list)
+    for row in rows:
+        buckets[(row["modality"], row["layer_set"], row["gamma"])].append(row)
+    out = []
+    for (modality, layer_set, gamma), group in sorted(buckets.items()):
+        truth = np.array([row["truth"] for row in group])
+        scores = np.array([[row[f"score_{label}"] for label in labels] for row in group])
+        base = np.array([[row[f"eager_baseline_score_{label}"] for label in labels] for row in group])
+        delta = class_margins(scores) - class_margins(base)
+        gain = np.array([row["mean_target_attention_mass"] - row["eager_baseline_mass"] for row in group])
+        metrics = class_summary(truth, scores, labels)
+        for row in metrics:
+            label = row["label"]
+            change_positive, change_negative = [], []
+            for j, name in enumerate(labels):
+                if label not in ("macro", name):
+                    continue
+                positive = truth == name
+                if positive.any():
+                    change_positive.append(float(delta[positive, j].mean()))
+                if (~positive).any():
+                    change_negative.append(float(delta[~positive, j].mean()))
+            out.append({
+                "split": split, "modality": modality, "layer_set": layer_set, "gamma": gamma, **row,
+                "mean_margin_delta_positive": float(np.mean(change_positive)) if change_positive else None,
+                "mean_margin_delta_negative": float(np.mean(change_negative)) if change_negative else None,
+                "mean_target_attention_mass": float(np.mean([r["mean_target_attention_mass"] for r in group])),
+                "mean_target_attention_mass_delta": float(gain.mean()),
+            })
+    return out
+
+
+def save_attention_outputs(output, scans, weights, parity, *, labels, split, tagged):
+    """Export a partition or a pooled exploratory view of existing forward rows."""
     from run_llm_probe import write_table
 
-    if args.protocol not in ("dual-v1", "dual-v2"):
-        raise ValueError("attention dose scan is for native dual-input protocols")
-    test = list(test)
-    if {case.subtype for case in test} != {"BCA", "PA"}:
-        raise ValueError("attention scan requires both BCA and PA held-out exams")
-    layers = tuple(sorted(set(getattr(args, "attention_layers", ANCHORS))))
-    if not layers or any(i not in ANCHORS for i in layers):
-        raise ValueError(f"attention scan layer choices must be a subset of {ANCHORS}")
-    parity_atol = float(getattr(args, "attention_parity_atol", 0.15))
-    if not math.isfinite(parity_atol) or parity_atol < 0:
-        raise ValueError("attention parity tolerance must be finite and non-negative")
-    groups = [(i,) for i in layers]
-    if getattr(args, "attention_joint", False) and len(layers) > 1:
-        groups.append(layers)
+    output = Path(output)
+    output.mkdir(parents=True, exist_ok=True)
+    if len(labels) == 2:
+        summary = summarize_dose(scans)
+        if tagged:
+            summary = [{"split": split, **row} for row in summary]
+        plot, panels = summary, None
+    else:
+        summary = summarize_five_dose(scans, labels, split)
+        plot = [dict(row, endpoint_auroc=row["auroc"]) for row in summary if row["label"] == "macro"]
+        panels = (("endpoint_auroc", "Macro one-vs-rest AUROC"),
+                  ("mean_margin_positive", "Macro positive-class margin"),
+                  ("mean_target_attention_mass", "Mean target attention mass"))
+    write_table(output / "attn_dose_response.csv", summary)
+    write_table(output / "attn_dose_cases.csv", scans)
+    write_table(output / "attn_dose_attention_mass.csv", weights)
+    write_table(output / "attn_dose_backend_parity.csv", parity)
+    write_dose_svg(output / "attn_dose_response.svg", plot, panels=panels)
+
+
+def collect_attention_rows(runtime, cases, labels, groups, layers, parity_atol, split, tagged):
+    """Run each condition once; pooled exports only consume these records."""
+    pair = len(labels) == 2
+    if not pair:
+        from mechanism_metrics import class_margins, class_predictions
+
+    def candidate_value(result):
+        value = (float(result.margin),) if pair else np.asarray(result.scores, dtype=float)
+        value = np.asarray(value)
+        if value.shape != ((1,) if pair else (len(labels),)) or not np.isfinite(value).all():
+            raise RuntimeError("unexpected or non-finite decision scores")
+        return value
 
     def measured(case, modality, group, gamma):
-        cache = {}
+        cache = defaultdict(list)
 
         @contextmanager
         def apply(rt, batch, positions, masks):
             with attention_intervention(rt, batch, positions, masks, layers=group, modality=modality, gamma=gamma) as trace:
                 yield
-            cache.update(trace.summary())
+            for layer, entry in trace.summary().items():
+                cache[layer].append(entry)
 
-        margin = float(runtime.run_case(case, intervention=apply, capture=False).margin)
-        if set(cache) != set(group) or not math.isfinite(margin):
-            raise RuntimeError("missing attention measurements or non-finite decision score")
-        return margin, cache
+        value = candidate_value(runtime.run_case(case, intervention=apply, capture=False))
+        if set(cache) != set(group):
+            raise RuntimeError("missing attention measurements")
+        # Support runtimes that enter the hook once per candidate microbatch.
+        summary = {}
+        for layer, entries in cache.items():
+            queries = sum(entry["measured_queries"] for entry in entries)
+            if queries < 1:
+                raise RuntimeError("no valid candidate-score queries measured")
+            mass = sum(entry["mean_target_attention_mass"] * entry["measured_queries"] for entry in entries) / queries
+            summary[layer] = {"mean_target_attention_mass": mass, "measured_queries": queries}
+        return value, summary
 
     scans, weights, parity = [], [], []
-    for index, case in enumerate(test, 1):
-        native = float(runtime.run_case(case, capture=False).margin)
+    for index, case in enumerate(cases, 1):
+        tags = {"split": split, "truth": case.subtype} if tagged else {}
+        native = candidate_value(runtime.run_case(case, capture=False))
         eager_margins = {}
         for modality in ("bmode", "cdfi"):
             eager, base = measured(case, modality, layers, 1.0)
@@ -318,7 +386,8 @@ def run_attention(runtime, test, args, output):
             for group in groups:
                 key = "joint" if len(group) > 1 else f"L{group[0]}"
                 for gamma in GAMMAS:
-                    margin, actual = (eager, {l: base[l] for l in group}) if gamma == 1 else measured(case, modality, group, gamma)
+                    value, actual = ((eager, {l: base[l] for l in group}) if gamma == 1
+                                     else measured(case, modality, group, gamma))
                     layer_masses = []
                     for layer in group:
                         mass = actual[layer]["mean_target_attention_mass"]
@@ -332,39 +401,109 @@ def run_attention(runtime, test, args, output):
                         weights.append({
                             "case_id": case.case_id, "patient_id": case.patient_id,
                             "modality": modality, "layer_set": key, "layer": layer, "gamma": gamma,
-                            **actual[layer], "eager_baseline_mass": original,
+                            **actual[layer], "eager_baseline_mass": original, **tags,
                         })
+                    if pair:
+                        fields = {"margin": float(value[0]), "eager_baseline_margin": float(eager[0])}
+                    else:
+                        pred, baseline_pred = class_predictions(np.stack([value, eager]), labels)
+                        fields = {"predicted": str(pred), "eager_baseline_predicted": str(baseline_pred)}
+                        margins, base_margins = class_margins(value), class_margins(eager)
+                        for j, label in enumerate(labels):
+                            fields.update({
+                                f"score_{label}": float(value[j]), f"margin_{label}": float(margins[j]),
+                                f"eager_baseline_score_{label}": float(eager[j]),
+                                f"eager_baseline_margin_{label}": float(base_margins[j]),
+                            })
                     scans.append({
                         "case_id": case.case_id, "patient_id": case.patient_id, "truth": case.subtype,
-                        "modality": modality, "layer_set": key, "gamma": gamma,
-                        "margin": margin, "eager_baseline_margin": eager,
+                        "modality": modality, "layer_set": key, "gamma": gamma, **fields,
                         "mean_target_attention_mass": float(np.mean([p[0] for p in layer_masses])),
                         "eager_baseline_mass": float(np.mean([p[1] for p in layer_masses])),
+                        **tags,
                     })
         eager_bmode, eager_cdfi = eager_margins["bmode"], eager_margins["cdfi"]
-        if abs(eager_bmode - eager_cdfi) > 1e-5:
+        if np.max(np.abs(eager_bmode - eager_cdfi)) > 1e-5:
             raise RuntimeError("gamma=1 no-op is not consistent across two eager attention trace passes")
-        if not math.isfinite(native):
-            raise RuntimeError("non-finite native endpoint")
-        parity.append({"case_id": case.case_id, "patient_id": case.patient_id, "truth": case.subtype,
-                       "native_margin": native, "eager_gamma1_margin": eager_bmode,
-                       "abs_margin_diff": abs(eager_bmode - native),
-                       "within_parity_atol": abs(eager_bmode - native) <= parity_atol,
-                       "parity_atol": parity_atol})
-        print(f"[attention] completed exam {index}/{len(test)}", flush=True)
-    summary = summarize_dose(scans)
+        if pair:
+            abs_diff = float(abs(eager_bmode[0] - native[0]))
+            fields = {"native_margin": float(native[0]), "eager_gamma1_margin": float(eager_bmode[0]),
+                      "abs_margin_diff": abs_diff}
+        else:
+            native_margins, eager_ovr = class_margins(native), class_margins(eager_bmode)
+            abs_diff = float(np.max(np.abs(eager_ovr - native_margins)))
+            fields = {"max_abs_margin_diff": abs_diff}
+            for j, label in enumerate(labels):
+                fields.update({f"native_margin_{label}": float(native_margins[j]),
+                               f"eager_gamma1_margin_{label}": float(eager_ovr[j])})
+        parity.append({"case_id": case.case_id, "patient_id": case.patient_id, "truth": case.subtype, **fields,
+                       "within_parity_atol": abs_diff <= parity_atol, "parity_atol": parity_atol, **tags})
+        tag = f"/{split}" if tagged else ""
+        print(f"[attention{tag}] completed exam {index}/{len(cases)}", flush=True)
+    return scans, weights, parity
+
+
+def run_attention(runtime, test, args, output, *, validation_cases=()):
+    """Run the frozen paired-dose suite on requested cohorts and export per-split outputs."""
+    from mechanism_metrics import FIVE_LABELS
+
+    if args.protocol not in ("dual-v1", "dual-v2"):
+        raise ValueError("attention dose scan is for native dual-input protocols")
+    labels = tuple(getattr(runtime, "candidates", ("BCA", "PA")))
+    if labels not in (("BCA", "PA"), tuple(FIVE_LABELS)):
+        raise ValueError("attention scan supports legacy BCA/PA or the fixed five-candidate label order")
+    pair = len(labels) == 2
+    split = getattr(args, "eval_split", "test")
+    cohorts = {"test": list(test), "validation": list(validation_cases)} if split == "both" else {split: list(test)}
+    if split not in ("test", "validation", "both"):
+        raise ValueError("invalid attention evaluation split")
+    for name, cases in cohorts.items():
+        truth = {case.subtype for case in cases}
+        if not truth or not truth.issubset(labels) or (pair and truth != set(labels)):
+            raise ValueError(f"invalid {name} attention cohort: require known labels (both BCA and PA in pair mode)")
+        if len({c.case_id for c in cases}) != len(cases):
+            raise ValueError(f"duplicate case IDs in {name} attention cohort")
+    if split == "both" and (
+        {c.patient_id for c in cohorts["test"]} & {c.patient_id for c in cohorts["validation"]}
+        or {c.case_id for c in cohorts["test"]} & {c.case_id for c in cohorts["validation"]}
+    ):
+        raise ValueError("attention validation and test cohorts must be disjoint by case and patient")
+    layers = tuple(sorted(set(getattr(args, "attention_layers", ANCHORS))))
+    if not layers or any(i not in ANCHORS for i in layers):
+        raise ValueError(f"attention scan layer choices must be a subset of {ANCHORS}")
+    parity_atol = float(getattr(args, "attention_parity_atol", 0.15))
+    if not math.isfinite(parity_atol) or parity_atol < 0:
+        raise ValueError("attention parity tolerance must be finite and non-negative")
+    groups = [(i,) for i in layers]
+    if getattr(args, "attention_joint", False) and len(layers) > 1:
+        groups.append(layers)
+
+    tagged = not pair or split != "test"
     output = Path(output)
-    output.mkdir(parents=True, exist_ok=True)
-    write_table(output / "attn_dose_response.csv", summary)
-    write_table(output / "attn_dose_cases.csv", scans)
-    write_table(output / "attn_dose_attention_mass.csv", weights)
-    write_table(output / "attn_dose_backend_parity.csv", parity)
-    write_dose_svg(output / "attn_dose_response.svg", summary)
-    mismatches = sum(not row["within_parity_atol"] for row in parity)
-    if mismatches:
-        print(f"[attention] WARNING: {mismatches}/{len(test)} SDPA/eager cases exceed the "
-              f"{parity_atol:g} margin tolerance. Interpret curves relative to their eager gamma=1 baseline.",
-              flush=True)
-    return {"attention_groups": [list(group) for group in groups],
-            "attention_backend_parity_mismatches": mismatches,
-            "attention_backend_max_margin_diff": max(r["abs_margin_diff"] for r in parity)}
+    combined = ([], [], [])
+    metrics_by_split = {}
+    for name, cases in cohorts.items():
+        scans, weights, parity = collect_attention_rows(runtime, cases, labels, groups, layers,
+                                                        parity_atol, name, tagged)
+        save_attention_outputs(output / name if split == "both" else output, scans, weights, parity,
+                               labels=labels, split=name, tagged=tagged)
+        mismatches = sum(not row["within_parity_atol"] for row in parity)
+        if mismatches:
+            print(f"[attention/{name}] WARNING: {mismatches}/{len(cases)} SDPA/eager cases exceed the "
+                  f"{parity_atol:g} margin tolerance. Interpret curves relative to their eager gamma=1 baseline.",
+                  flush=True)
+        metrics_by_split[name] = {
+            "cases": len(cases), "parity_mismatches": mismatches,
+            "max_margin_diff": max(row["abs_margin_diff" if pair else "max_abs_margin_diff"] for row in parity),
+        }
+        for dest, added in zip(combined, (scans, weights, parity)):
+            dest.extend(added)
+    if split == "both":
+        save_attention_outputs(output / "pooled_exploratory", *combined, labels=labels,
+                               split="pooled_exploratory", tagged=True)
+    result = {"attention_groups": [list(group) for group in groups],
+              "attention_backend_parity_mismatches": sum(row["parity_mismatches"] for row in metrics_by_split.values()),
+              "attention_backend_max_margin_diff": max(row["max_margin_diff"] for row in metrics_by_split.values())}
+    if tagged:
+        result["attention_by_split"] = metrics_by_split
+    return result

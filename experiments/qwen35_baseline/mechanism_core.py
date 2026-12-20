@@ -14,16 +14,18 @@ ANCHORS = tuple(range(4, 33, 4))
 
 @dataclass
 class MechanismResult:
-    scores: tuple[float, float]
+    scores: tuple[float, ...]
     states: np.ndarray | None = None
     lens_scores: np.ndarray | None = None
-    native_scores: tuple[float, float] | None = None
+    native_scores: tuple[float, ...] | None = None
     candidate_ids: tuple[tuple[int, ...], ...] = ()
     layout: tuple = ()
     resized: bool = False
 
     @property
     def margin(self):
+        if len(self.scores) != 2:
+            raise ValueError("Pair margin requires two candidates; use class_margins for five-class")
         return self.scores[0] - self.scores[1]
 
 
@@ -43,14 +45,15 @@ def encode_candidates(tokenizer, rendered, candidates):
 
 def score_layout(length, ids):
     """Return per-row predictor positions, their flattened indexes, and target IDs."""
-    if len(ids) != 2 or any(not suffix for suffix in ids):
-        raise ValueError("Exactly two nonempty candidate continuations are required")
+    if length < 1 or len(ids) < 2 or any(not suffix for suffix in ids):
+        raise ValueError("A prompt and at least two nonempty candidate continuations are required")
     base = length - 1
     if max(map(len, ids)) == 1:
-        return ((base,),), ((0,), (0,)), tuple(map(tuple, ids))
+        return ((base,),), tuple((0,) for _ in ids), tuple(map(tuple, ids))
     positions = tuple(tuple(range(base, base + len(suffix))) for suffix in ids)
-    cut = len(ids[0])
-    return positions, (tuple(range(cut)), tuple(range(cut, cut + len(ids[1])))), tuple(map(tuple, ids))
+    cuts = np.cumsum([0, *map(len, ids)])
+    indexes = tuple(tuple(range(int(a), int(b))) for a, b in zip(cuts[:-1], cuts[1:]))
+    return positions, indexes, tuple(map(tuple, ids))
 
 
 def image_token_runs(values, token_id, expected):
@@ -154,7 +157,7 @@ def project_fp32(torch, norm, head, hidden, score_indices, targets, vocab_chunk=
 
 
 class MechanismRuntime:
-    """Run exact two-candidate prefixes with optional hooks and FP32 scoring."""
+    """Run exact candidate prefixes with optional hooks and FP32 scoring."""
 
     def __init__(self, args):
         import torch
@@ -162,7 +165,10 @@ class MechanismRuntime:
         from transformers import AutoProcessor
         from model_utils import load_qwen_model
 
+        from mechanism_metrics import FIVE_LABELS
+
         self.torch, self.protocol = torch, args.protocol
+        self.candidates = FIVE_LABELS if getattr(args, "task", "bca-pa") == "five-class" else LABELS
         self.max_prompt_tokens = args.max_prompt_tokens
         self.vocab_chunk = getattr(args, "vocab_chunk", 8192)
         if not torch.cuda.is_available() or not torch.cuda.is_bf16_supported():
@@ -221,7 +227,7 @@ class MechanismRuntime:
                     {"type":"image", "image":image}])
         else:
             messages = prompt_messages(case, self.protocol, images.get("bmode"), images["cdfi"])
-        result = self.run_messages(messages, LABELS, modalities=modalities, intervention=intervention,
+        result = self.run_messages(messages, self.candidates, modalities=modalities, intervention=intervention,
                                    capture=capture, lens=lens)
         return replace(result, resized=resized)
 

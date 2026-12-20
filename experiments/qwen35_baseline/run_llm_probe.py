@@ -51,7 +51,7 @@ class Result:
         return self.scores[0] - self.scores[1]
 
 
-def read_fold(manifest, splits, fold, dual):
+def read_fold(manifest, splits, fold, dual, *, include_validation=False):
     with manifest.open(encoding="utf-8-sig", newline="") as f:
         reader = csv.DictReader(f)
         keys = {"case_id", "patient_id", "gland_code", "subtype", "outpatient_text", "image_path"}
@@ -82,7 +82,7 @@ def read_fold(manifest, splits, fold, dual):
         groups.append(group)
     if set(cases) != seen_cases:
         raise ValueError("Fold does not completely cover manifest")
-    return groups[0], groups[2]
+    return tuple(groups) if include_validation else (groups[0], groups[2])
 
 
 def choose_donor(case, pool, modality, seed):

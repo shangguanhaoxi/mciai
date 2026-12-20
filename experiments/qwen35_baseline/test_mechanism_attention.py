@@ -4,6 +4,8 @@ import csv
 import math
 import tempfile
 import unittest
+
+import numpy as np
 from contextlib import contextmanager
 from pathlib import Path
 from types import SimpleNamespace
@@ -66,6 +68,73 @@ class AttentionDoseTests(unittest.TestCase):
             self.assertEqual(len(results), 2 * 3 * len(GAMMAS))
             self.assertTrue(all(float(row["endpoint_auroc"]) == 1 for row in results))
             self.assertIn("<svg", (Path(temp) / "attn_dose_response.svg").read_text())
+
+
+    def test_five_class_dose_partitions_and_pooled_export_without_forward_repeats(self):
+        from mechanism_metrics import FIVE_LABELS, class_margins
+
+        class FiveRuntime:
+            candidates = tuple(FIVE_LABELS)
+            forwards = 0
+
+            def run_case(self, case, *, intervention=None, capture=True):
+                self.forwards += 1
+                if intervention is not None:
+                    with intervention(self, None, None, None):
+                        pass
+                scores = -np.arange(len(self.candidates), dtype=float)
+                scores[self.candidates.index(case.subtype)] += 10
+                return SimpleNamespace(scores=tuple(scores))
+
+        @contextmanager
+        def fake_intervention(_rt, _batch, _positions, _masks, *, layers, modality, gamma):
+            yield SimpleNamespace(summary=lambda: {
+                layer: {"mean_target_attention_mass": gamma / (1 + gamma), "measured_queries": 1}
+                for layer in layers
+            })
+
+        def cases(prefix, labels):
+            return [SimpleNamespace(case_id=f"{prefix}{i}", patient_id=f"{prefix}{i}", subtype=label)
+                    for i, label in enumerate(labels)]
+
+        def read(path):
+            with path.open() as stream:
+                return list(csv.DictReader(stream))
+
+        test = cases("t", FIVE_LABELS)
+        val = cases("v", FIVE_LABELS[:2])
+        args = SimpleNamespace(protocol="dual-v1", attention_layers=[16], attention_joint=False, eval_split="both")
+        with tempfile.TemporaryDirectory() as temp, patch("mechanism_attention.attention_intervention", fake_intervention):
+            runtime = FiveRuntime()
+            out = Path(temp)
+            result = run_attention(runtime, test, args, out, validation_cases=val)
+            expected_calls = (len(test) + len(val)) * (1 + 2 + 2 * (len(GAMMAS) - 1))
+            self.assertEqual(runtime.forwards, expected_calls)
+            self.assertEqual(result["attention_by_split"]["test"]["cases"], len(test))
+            self.assertEqual(result["attention_by_split"]["validation"]["cases"], len(val))
+            for name in ("test", "validation", "pooled_exploratory"):
+                summary = read(out / name / "attn_dose_response.csv")
+                self.assertEqual(len(summary), 2 * len(GAMMAS) * (len(FIVE_LABELS) + 1))
+                self.assertEqual({row["label"] for row in summary}, set(FIVE_LABELS) | {"macro"})
+                self.assertEqual({row["split"] for row in summary}, {name})
+                macro = [row for row in summary if row["label"] == "macro"]
+                self.assertTrue(all(float(row["auroc"]) == 1 for row in macro))
+                if name == "validation":
+                    unsupported = [row for row in summary if row["label"] in set(FIVE_LABELS[2:])]
+                    self.assertTrue(all(row["recall"] == "" and row["auroc"] == "" for row in unsupported))
+                raw = read(out / name / "attn_dose_cases.csv")
+                for row in raw:
+                    self.assertEqual(row["truth"], row["predicted"])
+                    scores = np.array([float(row[f"score_{label}"]) for label in FIVE_LABELS])
+                    stored = np.array([float(row[f"margin_{label}"]) for label in FIVE_LABELS])
+                    np.testing.assert_allclose(class_margins(scores), stored)
+                self.assertIn("<svg", (out / name / "attn_dose_response.svg").read_text())
+            pooled = read(out / "pooled_exploratory" / "attn_dose_cases.csv")
+            self.assertEqual({row["split"] for row in pooled}, {"test", "validation"})
+            before = runtime.forwards
+            with self.assertRaisesRegex(ValueError, "disjoint"):
+                run_attention(runtime, test, args, out, validation_cases=test[:1])
+            self.assertEqual(runtime.forwards, before)
 
 
 @unittest.skipUnless(torch is not None, "CPU torch unavailable")
@@ -143,6 +212,25 @@ class AttentionTensorTests(unittest.TestCase):
                 self.assertEqual(text_config._attn_implementation, old_backend)
                 self.assertEqual((len(module._forward_hooks), len(module._forward_pre_hooks)), before)
                 torch.testing.assert_close(model(**batch, use_cache=False).logits, native)
+
+                # Real Qwen attention with five unequal candidate suffixes and
+                # the actual runner's image replication and padding/token masks.
+                from mechanism_core import prepare_score_batch
+
+                prompt = {name: value[:1] for name, value in batch.items()
+                          if name not in ("image_grid_thw", "pixel_values")}
+                prompt["image_grid_thw"] = batch["image_grid_thw"][:2]
+                prompt["pixel_values"] = batch["pixel_values"][:8]
+                candidate_ids = ((21,), (22, 23, 24), (25,), (26, 27), (28, 29))
+                five, pos, _, _, five_masks, _ = prepare_score_batch(
+                    torch, prompt, candidate_ids, 0, 52, ("bmode", "cdfi"), 16)
+                self.assertEqual(five["input_ids"].shape[0], 5)
+                with attention_intervention(runtime, five, pos, five_masks, layers=(16,),
+                                            modality="cdfi", gamma=0) as trace:
+                    logits = model(**five, use_cache=False).logits
+                self.assertTrue(torch.isfinite(logits).all())
+                self.assertEqual(trace.summary()[16]["measured_queries"], 9)
+                self.assertEqual(trace.summary()[16]["mean_target_attention_mass"], 0.0)
         finally:
             torch.set_num_threads(old_threads)
 

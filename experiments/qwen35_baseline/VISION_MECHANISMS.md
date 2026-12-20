@@ -2,6 +2,21 @@
 
 这个入口沿用原有患者级划分，在冻结的 Qwen3.5-9B 上比较外部线性可读性、模型自身词表读出和定点干预。它不替代五分类联合生成评估，也不更新 Qwen 或 LoRA。推荐先跑 Fold 0 的 2A、3，接着跑 4A、2B，4B 等人工审核标注齐备后单独跑。
 
+## 五亚型与验证集扩展
+
+原来的腮腺 BCA/PA 模式仍是默认，并保留与历史结果的对照。要同时评估 ACC、BCA、MEC、PA、Warthin，在下方命令中加：
+
+```bash
+--task five-class --eval-split both
+```
+
+例如把双图 step 50/150 的调用改成 `--experiments 2a 3 --protocol dual-v1 --fold 0 --task five-class --eval-split both`，其余权重、manifest 和 split 路径不变；输出目录必须选新的。第二阶段可用同样选项运行 `--experiments 4a 2b`。4B 仍按人工核实的可见征象选样，不按病理亚型比例抽样；如果用 `both`，把人工 CSV 的每行标成其真实的 `test` 或 `validation`。
+
+- `test/` 是主报告；`validation/` 分开看；`pooled_exploratory/` 是两者合并后的探索性统计，不是额外的独立测试集，也不用它选择阈值、层、剂量或 checkpoint。
+- 每个 split 保留真实病例比例，不补采样。输出每类样本数、one-vs-rest AUROC、召回率和最常见误分类，另有各可估类别等权的宏平均；某类缺少正例或负例时 AUROC 留空，不填 0 或 0.5。保留腺体字段用于检查腺体构成。
+- 五类仍使用同一个提示和与类别字符串相对应的完整候选序列分数。各类别的 margin 是该类 log 分数减去其余四类分数的 log-sum-exp。它不是自由生成五分类，也不是校准过的病理概率。
+- 原验证集没有参与梯度更新，但曾用于挑选 checkpoint。外部探针只用原训练划分拟合；验证集、测试集、合并结果不参与拟合。真实权重仍从 Drive 直接读。
+
 | 编号 | 操作 | 看什么 |
 |---|---|---|
 | 2A | 相同病例、同一诊断提示下比较每一层独立线性探针和模型原装 RMSNorm + lm_head 的 Logit Lens | 保存 L1–L32；图上标 L4/8/12/16/20/24/28/32。看两条读出曲线何时分离，不依赖事后挑出的 L12 峰值。 |
@@ -57,7 +72,7 @@ done
 case_id,split,sign,human_verified,visibility,label
 ```
 
-- `split` 填 `test`；只接受当前折留出病例的 ID，`human_verified` 填 `true`。
+- `split` 必须是与当前折一致的 `test` 或 `validation`；只接受允许的留出病例 ID，`human_verified` 填 `true`。
 - `visibility` 填 `assessable` 或 `not_assessable`。前者填二元 `label`（`0` 否，`1` 是），后者留空。人工需要检查送给模型的同一张静态帧。
 - `sign` 只接受 `microcyst_or_cleft`、`margin_clear`、`echo_homogeneous`、`color_flow_present`。前三项用灰阶，最后一项用 CDFI。脚本对调选项 A/B 并合并评分；单图没有灰阶时记为不支持。
 

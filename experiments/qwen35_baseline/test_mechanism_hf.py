@@ -69,6 +69,13 @@ class TinyQwenIntegration(unittest.TestCase):
                 reference.append(sum(scores))
         np.testing.assert_allclose(result.scores, reference, rtol=0, atol=1e-5)
 
+        five_ids = ((7, 8), (9,), (10, 11, 12), (13,), (14, 15))
+        five = runner._forward(prompt, five_ids, ("bmode", "cdfi"), None, True, True)
+        self.assertEqual(five.lens_scores.shape, (32, 5))
+        np.testing.assert_allclose(five.scores, five.native_scores, rtol=0, atol=1e-5)
+        np.testing.assert_allclose(five.scores[:2], reference, rtol=0, atol=1e-5)
+        self.assertRaises(ValueError, lambda: five.margin)
+
         from mechanism_attention import attention_intervention
         from mechanism_followups import make_residual_patch
 
