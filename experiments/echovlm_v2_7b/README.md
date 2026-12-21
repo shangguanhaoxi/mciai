@@ -97,6 +97,10 @@ python -u experiments/echovlm_v2_7b/evaluate.py \
 
 The evaluation defaults to the test split and unloads Drive after successful completion. Add --keep-drive-mounted if more work will follow in the same Runtime. For validation-only evaluation, use --split validation; validation must not be reported as test performance.
 
+## Frozen diagnostic comparison
+
+See [EchoVLM × Qwen experiments and Colab cells](VISUAL_DIAGNOSTICS.md). This path reuses the trained adapter and does not retrain the model.
+
 ## Outputs
 
 - final_adapter/: best LoRA adapter and saved processor
