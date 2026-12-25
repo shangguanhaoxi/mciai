@@ -12,7 +12,13 @@ import json
 import os
 from pathlib import Path
 import re
+import sys
 import tempfile
+
+# The existing baseline helpers use sibling imports inside their directory.
+# Reuse them without moving or changing earlier experiments.
+_BASELINE_DIR = Path(__file__).resolve().parents[1] / "qwen35_baseline"
+sys.path.insert(0, str(_BASELINE_DIR))
 
 LABELS = ("ACC", "BCA", "MEC", "PA", "Warthin")
 PROTOCOL = "dual_bmode_cdfi_clinical_v1"
