@@ -97,7 +97,8 @@ class CLITests(unittest.TestCase):
             payload = repr(cot.messages_for(query.clinical, "test bmode", "test cdfi"))
             for secret in ("PRIVATE_TRUTH_SENTINEL", "REPORT_SENTINEL", "PATHOLOGY_SENTINEL"):
                 self.assertNotIn(secret, payload)
-            self.assertEqual(set(vars(query)), {"clinical", "bmode", "cdfi"})
+            self.assertEqual(set(vars(query)), {"case_id", "clinical", "bmode", "cdfi"})
+            self.assertEqual(query.case_id, query.clinical.split()[-1])
             return cot.generation_record(complete(), [1, 9], [9], 30)
         return call
 
@@ -139,3 +140,38 @@ class CLITests(unittest.TestCase):
         self.cli("--eval-split", "validation", "--smoke-count", "1")
         self.assertEqual(self.calls, ["clinical v0"])
         self.assertFalse((self.root / "out" / "test").exists())
+
+class RuntimeImageTests(unittest.TestCase):
+    def test_case_id_reaches_real_bmode_loader_but_not_prompt(self):
+        import nrrd
+        import numpy as np
+        from PIL import Image
+
+        class ImagesChecked(Exception):
+            pass
+
+        class Processor:
+            def apply_chat_template(self, messages, **kwargs):
+                images = [item["image"] for item in messages[1]["content"]
+                          if item["type"] == "image"]
+                self_test.assertEqual([im.size for im in images], [(2, 3), (4, 5)])
+                self_test.assertEqual(images[0].getpixel((1, 2)), (6, 6, 6))
+                self_test.assertEqual(images[1].getpixel((0, 0)), (255, 0, 0))
+                self_test.assertNotIn(cid, repr(messages))
+                raise ImagesChecked
+
+        self_test = self
+        cid = "synthetic-case-27"
+        with tempfile.TemporaryDirectory() as temp:
+            case_dir = Path(temp) / cid
+            case_dir.mkdir()
+            bmode = case_dir / (cid + ".nrrd")
+            cdfi = case_dir / "cdfi.png"
+            nrrd.write(str(bmode), np.arange(1, 7, dtype=np.uint8).reshape(2, 3),
+                       index_order="F")
+            Image.new("RGB", (4, 5), "red").save(cdfi)
+            runtime = cot.Runtime.__new__(cot.Runtime)
+            runtime.processor = Processor()
+            query = cot.Query(cid, "合成初诊文本", str(bmode), str(cdfi))
+            with self.assertRaises(ImagesChecked):
+                runtime(query)

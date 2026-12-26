@@ -33,6 +33,7 @@ SYSTEM = """你是唾液腺超声研究中的辅助分析模型。仅依据给�
 
 @dataclass(frozen=True)
 class Query:
+    case_id: str
     clinical: str
     bmode: str
     cdfi: str
@@ -116,7 +117,7 @@ def select_splits(validation, test, args):
 def read_inputs(args):
     from run_llm_probe import read_fold
     _, val, test = read_fold(args.manifest, args.splits, 0, True, include_validation=True)
-    return {split: [(c.case_id, Query(c.clinical, c.bmode, c.cdfi)) for c in group]
+    return {split: [(c.case_id, Query(c.case_id, c.clinical, c.bmode, c.cdfi)) for c in group]
             for split, group in select_splits(val, test, args).items()}
 
 
@@ -195,7 +196,7 @@ class Runtime:
         from PIL import Image
         from dual_image_io import load_bmode
 
-        bmode = load_bmode({"case_id": "query", "image_path": q.cdfi, "volume_path": q.bmode})
+        bmode = load_bmode({"case_id": q.case_id, "image_path": q.cdfi, "volume_path": q.bmode})
         with Image.open(q.cdfi) as im:
             cdfi = im.convert("RGB")
         messages = messages_for(q.clinical, bmode, cdfi)
