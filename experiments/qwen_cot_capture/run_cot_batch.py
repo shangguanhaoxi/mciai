@@ -19,6 +19,36 @@ def clip_at_eos(ids, eos):
     return ids
 
 
+def progress_snapshot(ids_batch, eos, elapsed, *, done=False):
+    tokens = sum(len(clip_at_eos(ids, eos)) for ids in ids_batch)
+    return dict(state="complete" if done else "generating",
+                decode_steps=max(map(len, ids_batch), default=0),
+                generated_tokens=tokens,
+                active_cases=0 if done else sum(not any(t in eos for t in ids) for ids in ids_batch),
+                elapsed_seconds=round(elapsed, 2),
+                output_tokens_per_second=round(tokens / elapsed, 2) if elapsed > 0 else 0.0)
+
+
+class Progress:
+    """Generation callback that samples only every 32 steps and never stops rows."""
+
+    def __init__(self, torch, width, eos, path, context, *, interval=32):
+        self.torch, self.width, self.eos = torch, width, set(eos)
+        self.path, self.context, self.interval = path, context, interval
+        self.start = perf_counter()
+
+    def publish(self, ids_batch, *, done=False):
+        elapsed = perf_counter() - self.start
+        serial.atomic_json(self.path, {**self.context, **progress_snapshot(
+            ids_batch, self.eos, elapsed, done=done)})
+
+    def __call__(self, input_ids, scores, **kwargs):
+        steps = input_ids.shape[-1] - self.width
+        if steps > 0 and steps % self.interval == 0:
+            self.publish(input_ids[:, self.width:].tolist())
+        return self.torch.zeros(input_ids.shape[0], dtype=self.torch.bool, device=input_ids.device)
+
+
 def collate(torch, examples, pad_id):
     sequence = {"input_ids", "attention_mask", "mm_token_type_ids", "token_type_ids"}
     vision = {"pixel_values", "image_grid_thw"}
@@ -72,7 +102,7 @@ class BatchedRuntime(serial.Runtime):
             raise ValueError("Expected one unpadded prompt with two images within the token budget")
         return x, n, enabled
 
-    def batch(self, queries):
+    def batch(self, queries, *, progress_context=None):
         torch = self.torch
         start = perf_counter()
         prepared = [self.prepare(q) for q in queries]
@@ -80,12 +110,23 @@ class BatchedRuntime(serial.Runtime):
         x = {k: v.to(self.device) for k, v in x.items()}
         # Native generate maintains multimodal RoPE, recurrent state and KV cache.
         # The shared prompt width is excluded from each returned token sequence.
+        gen_kwargs = {}
+        monitor = None
+        if self.args.progress_file is not None:
+            from transformers import StoppingCriteriaList
+
+            monitor = Progress(torch, width, self.eos, self.args.progress_file, progress_context or {})
+            monitor.publish([[] for _ in queries])
+            gen_kwargs["stopping_criteria"] = StoppingCriteriaList([monitor])
         with torch.inference_mode():
             out = self.model.generate(**x, do_sample=False, num_beams=1, use_cache=True,
                                       eos_token_id=self.eos, pad_token_id=self.pad,
-                                      max_new_tokens=self.args.max_new_tokens, return_dict_in_generate=False)
+                                      max_new_tokens=self.args.max_new_tokens, return_dict_in_generate=False,
+                                      **gen_kwargs)
             ids_batch = out[:, width:].tolist()
         elapsed = perf_counter() - start
+        if monitor is not None:
+            monitor.publish(ids_batch, done=True)
         if len(ids_batch) != len(queries):
             raise RuntimeError("Generation returned unexpected number of sequences")
         rows = []
@@ -132,10 +173,18 @@ def run(args, cohorts, identity, runtime_factory=BatchedRuntime):
                                             or "generated_token_ids" not in row or row["batch_start"] != start + 1):
                         raise ValueError(f"Malformed cached row: {split}/{start + 1}")
                 if any(row is None for row in saved):
+                    progress_context = dict(split=split, batch_start=start + 1,
+                                            batch_end=start + len(batch), split_total=len(group))
+                    if args.progress_file is not None:
+                        serial.atomic_json(args.progress_file, {**progress_context, "state": "preparing"})
                     if runtime is None:
                         runtime = runtime_factory(args)
                     try:
-                        generated, elapsed = runtime.batch([q for _, q in batch])
+                        if args.progress_file is None:
+                            generated, elapsed = runtime.batch([q for _, q in batch])
+                        else:
+                            generated, elapsed = runtime.batch([q for _, q in batch],
+                                                               progress_context=progress_context)
                     except RuntimeError as exc:
                         if "out of memory" in str(exc).lower():
                             raise RuntimeError("Batch did not fit. Keep this directory; try a smaller --batch-size in a fresh directory.") from exc
@@ -222,12 +271,19 @@ def main(argv=None):
     p.add_argument("--batch-size", type=serial.positive_int, default=4)
     p.add_argument("--merge-lora", action="store_true")
     p.add_argument("--serial-reference", type=Path)
+    p.add_argument("--progress-file", type=Path, help="Optional separate JSON status file; refreshed every 32 decode steps")
     p.add_argument("--resume", action="store_true")
     args = p.parse_args(argv)
     if args.smoke_count and args.smoke_count >= min(serial.COUNTS.values()):
         p.error("smoke must be smaller than the holdout splits")
     if args.serial_reference and args.serial_reference.resolve() == args.output_dir.resolve():
         p.error("the serial reference and batched output must be distinct")
+    if args.progress_file:
+        args.progress_file = args.progress_file.resolve()
+        if args.progress_file.suffix != ".json" or not args.progress_file.parent.is_dir():
+            p.error("--progress-file must be a .json file in an existing directory")
+        if args.progress_file.is_relative_to(args.output_dir.resolve()):
+            p.error("--progress-file must be outside the output directory")
     cohorts = serial.read_inputs(args)
     identity = serial.run_identity(args, cohorts)
     identity.update(backend="hf_bf16_leftpad_batched", batch_size=args.batch_size,
