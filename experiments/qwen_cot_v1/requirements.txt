@@ -1,0 +1,7 @@
+transformers==5.27.0
+peft==0.22.0
+accelerate>=1.10,<2
+safetensors>=0.5.3
+Pillow>=11
+numpy>=1.26,<3
+pynrrd>=1,<2

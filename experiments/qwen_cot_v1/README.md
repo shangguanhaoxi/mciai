@@ -1,0 +1,16 @@
+# Qwen3.5-9B two-stage CoT V1
+
+Experimental Fold0 baseline for salivary-gland subtype classification. This adds a separate training/inference/evaluation interface; historical runners and results are unchanged. It does not ship a model, adapter, specimen, or populated manifest.
+
+- `run_cot_v1.py preflight` validates the private paired-image manifest, patient separation (233/79/80 exams), input leakage and reference coverage.
+- `train` uses the original 9B BF16 snapshot and language-only LoRA. The native Qwen assistant wrapper is preserved, with no fabricated reasoning. Structured V3 image fields and faithful outpatient facts are masked individually when unreliable; ambiguous multi-lesion/postoperative reports are excluded from visual fact supervision. No audited diagnostic rationale is available to this runner, so basis/limitations values have zero supervision; their structure, category and end-of-message token are supervised. A `--smoke-count` adapter is barred from formal inference.
+- `infer` generates with native thinking and the visible evidence/assessment schema. It saves original generated token IDs and textual output, including all real tokens generated through the actual batched monitor notification. Early-stop diagnostics identify the earliest detected end and the monitor notification step. Only the pre-hit visible evidence can enter standalone visual scoring. Finished rows never stop their batch peers. Use a separate output directory for each new configuration; resume requires the same declared run config.
+- `evaluate` joins the truth **after** generation and scores the complete split denominator. The code distinguishes clinical/ultrasound boundary and blood-flow abundance/distribution. It reports evidence availability, early diagnosis, weak V3 report agreement and per-sign coverage/recall/false positives. Report agreement is not frame-level ground truth. Per-field free-text exact-normalized match is intentionally conservative; key signs have explicit dictionaries. Patient-level aggregation for failed generations is not defined.
+- `select` forms an immutable validation choice. For `infer --split test`, the same selected checkpoint, generation settings, environment and batch size must be supplied. Do not use test metrics to adjust parameters.
+- `replay` checks historical validation-only token IDs without model execution. A raw generated-text-only file is not sufficient for exact replay.
+
+Technical CLI flags are described by `run_cot_v1.py SUBCOMMAND --help`. Inputs are the existing split and manifest contracts from `qwen35_baseline`. The only labels are ACC, BCA, MEC, PA, WT (original manifest Warthin maps to WT). Logs show counts, not private notes; output artifacts remain private.
+
+CPU test: `python experiments/qwen_cot_v1/test_v1.py`. Set `QWEN_V1_PROCESSOR` to the local public official processor/tokenizer snapshot to also exercise a tiny Qwen3.5 with genuine paired-image preprocessing, forward/backward, adapter save/reload and sampled batched generation. CPU tests use synthetic images and random tiny weights, not the real 9B checkpoint or real patient images.
+
+Runtime is pinned to Transformers 5.27.0 / PEFT 0.22.0. Install the Torch/TorchVision pair appropriate for the CPU or CUDA runtime; do not replace working CUDA Torch with a CPU build.
