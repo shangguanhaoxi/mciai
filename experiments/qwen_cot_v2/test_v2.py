@@ -67,6 +67,12 @@ class Tests(unittest.TestCase):
         self.assertNotIn("SECRET",repr(m))
         self.assertIn("轮廓规则",repr(m))
         self.assertIn("WT：沃辛瘤",repr(m));self.assertNotIn("Warthin tumor",repr(m))
+        images={k:row[k] for k in v.IMAGE_KEYS}
+        compared=v.classify_messages(evidence(),images,lambda r:("IMAGE1","IMAGE2"))
+        self.assertEqual(m[0]["content"],compared[0]["content"][0]["text"])
+        self.assertEqual([x["image"] for x in compared[0]["content"][1:]],["IMAGE1","IMAGE2"])
+        with self.assertRaises(ValueError):
+            v.classify_messages(evidence(),row,lambda r:("IMAGE1","IMAGE2"))
         e=evidence();e["bmode"]["other"]="倾向腺样囊性癌"
         with self.assertRaises(ValueError):
             v.classify_messages(e)
@@ -77,14 +83,17 @@ class Tests(unittest.TestCase):
                 self.calls=[]
             def seed(self,s):
                 self.seed_value=s
-            def __call__(self,rows,stage,cap,limit):
-                self.calls.append((stage,len(rows)))
+            def __call__(self,rows,stage,cap,limit,*,thinking_input="evidence_only"):
+                self.calls.append((stage,len(rows),thinking_input))
                 if stage==1:
                     assert all(set(r)==set(v.CASE_KEYS) for r in rows)
                     return [fake_result(1,"<evidence>"+json.dumps(evidence(),ensure_ascii=False)+"</evidence>"),
                             fake_result(1,"unfinished","cap")]
-                assert rows==[evidence()]
-                return [fake_result(2,"候选五类逐一对比</think>PA")]
+                if thinking_input=="evidence_only":
+                    assert rows==[evidence()]
+                    return [fake_result(2,"候选五类逐一对比</think>PA")]
+                assert rows==[dict(evidence=evidence(),images=dict(case_id="0",volume_path="nrrd",image_path="png"))]
+                return [fake_result(2,"候选五类逐一对比</think>WT")]
         fake=Fake()
         a=SimpleNamespace(limit=2,batch_size=2,seed=42,evidence_tokens=1024,evidence_prompt=4096,
                           thinking_tokens=4192,thinking_prompt=4096,presence_penalty=1.5)
@@ -92,21 +101,68 @@ class Tests(unittest.TestCase):
                       outpatient_text="初诊私有原文",subtype="PA",report_text="报告不应传入") for i in range(2)]
         with tempfile.TemporaryDirectory() as d:
             path=Path(d)
-            e,c=v.run_split(records,"validation","both",path,{},a,fake)
-            self.assertEqual(fake.calls,[(1,2),(2,1)])
+            e,dirs,pair=v.run_split(records,"validation","both",path,{},a,fake)
+            c=dirs["evidence_only"]
+            self.assertIsNone(pair)
+            self.assertEqual(fake.calls,[(1,2,"evidence_only"),(2,1,"evidence_only")])
             self.assertEqual(v.read_json(c/"summary.json")["accuracy_all_cases"],.5)
             es=(e/"predictions.jsonl").read_bytes()
-            e2,c2=v.run_split(records,"validation","classify",path,{},a,fake)
-            self.assertEqual((e2,c2),(e,c))
+            e2,dirs2,_=v.run_split(records,"validation","classify",path,{},a,fake)
+            self.assertEqual((e2,dirs2),(e,dirs))
             self.assertEqual(len(fake.calls),2)
             a.thinking_tokens=2048
-            e3,c3=v.run_split(records,"validation","classify",path,{},a,fake)
-            self.assertEqual(e3,e);self.assertNotEqual(c3,c);self.assertEqual(fake.calls[-1],(2,1))
+            e3,dirs3,_=v.run_split(records,"validation","classify",path,{},a,fake)
+            c3=dirs3["evidence_only"]
+            self.assertEqual(e3,e);self.assertNotEqual(c3,c);self.assertEqual(fake.calls[-1],(2,1,"evidence_only"))
             self.assertEqual((e/"predictions.jsonl").read_bytes(),es)
             for line in (c3/"predictions.jsonl").read_text().splitlines():
                 self.assertNotIn("初诊私有原文",line)
+            a.thinking_input="both"
+            e4,dirs4,pair=v.run_split(records,"validation","classify",path,{},a,fake)
+            self.assertEqual(e4,e);self.assertEqual(dirs4["evidence_only"],c3)
+            self.assertEqual(fake.calls[-1],(2,1,"evidence_images"))
+            self.assertEqual(len(fake.calls),4)
+            pair_stat=v.read_json(pair)
+            self.assertEqual(pair_stat["n_pairs"],2)
+            self.assertEqual(pair_stat["both_valid_label_rate"],.5)
+            self.assertEqual(pair_stat["correctness_transitions_all_cases"],
+                             dict(both_correct=0,only_evidence_correct=1,only_images_correct=0,both_incorrect=1))
+            self.assertEqual(pair_stat["accuracy_difference_images_minus_only"],-.5)
             with self.assertRaisesRegex(ValueError,"completed frozen"):
                 v.run_split(records,"test","classify",path,{},a,fake)
+
+    def test_exact_legacy_cache_reuse_no_new_evidence_calls(self):
+        a=SimpleNamespace(limit=1,batch_size=1,seed=42,evidence_tokens=1024,evidence_prompt=4096,
+                          thinking_tokens=4192,thinking_prompt=4096,presence_penalty=1.5)
+        r=dict(case_id="case-1",gland_code="PG",volume_path="nrrd",image_path="png",
+               outpatient_text="专科初诊",subtype="PA",report_text="报告不应传入")
+        old_base=dict(model={"path":"/base"},adapter={"path":"/adapter"},data={"fold":0},gpu="L4",
+                      protocol="v2_frozen_evidence_native_thinking",dependencies={"torch":"2"})
+        old_cfg=v.metadata(dict(old_base,implementation=v.LEGACY_EVIDENCE_IMPLEMENTATION,
+                                commit=v.LEGACY_EVIDENCE_COMMIT),dict(
+            split="validation",ids=["case-1"],sample_size=1,batch_size=1,stage=1,cap=1024,prompt_limit=4096,
+            template=v.EVIDENCE_TASK,thinking=False,sampling=False))
+        base=dict(old_base,implementation="new implementation",commit="new commit")
+        class Backend:
+            def seed(self,seed):
+                pass
+            def __call__(self,rows,stage,*args):
+                assert stage==2 and rows==[evidence()]
+                return [fake_result(2,"中文鉴别</think>PA")]
+        with tempfile.TemporaryDirectory() as d:
+            p=Path(d)
+            legacy=p/"evidence"/"validation"/old_cfg["fingerprint"][:16]
+            v.atomic(legacy/"config.json",old_cfg)
+            raw=dict(fake_result(1,"<evidence>"+json.dumps(evidence(),ensure_ascii=False)+"</evidence>"),
+                     case_id="case-1",split="validation",
+                     cache_key=v.signature(dict(stage=old_cfg["fingerprint"],row=v.only_inputs(r))))
+            v.atomic(legacy/"cases"/"0001.json",raw)
+            v.atomic(legacy/"predictions.jsonl",[raw],ndjson=True)
+            legacy_bytes=(legacy/"cases"/"0001.json").read_bytes()
+            e,dirs,_=v.run_split([r],"validation","classify",p,base,a,Backend())
+            self.assertEqual((legacy/"cases"/"0001.json").read_bytes(),legacy_bytes)
+            self.assertEqual(v.read_json(e/"summary.json")["legacy_cases_reused"],1)
+            self.assertEqual(v.read_json(dirs["evidence_only"]/"summary.json")["n_correct"],1)
 
     def test_cli_smoke(self):
         a=v.cli(["--manifest","m","--splits","s","--model-dir","w","--adapter","a","--out","o",
@@ -144,11 +200,15 @@ class Tests(unittest.TestCase):
             self.assertNotIn("<|image_pad|>",q)
             first=backend([a,b],1,3,4096)
             second=backend([evidence(),evidence()],2,3,4096)
-            for group in (first,second):
+            image_inputs=[dict(evidence=evidence(),images={k:r[k] for k in v.IMAGE_KEYS}) for r in (a,b)]
+            prompt=v.template_prefix(p,v.classify_messages(evidence(),image_inputs[0]["images"],image_pair),2)
+            self.assertIn("<|image_pad|>",prompt);self.assertTrue(prompt.endswith("<think>\n"))
+            third=backend(image_inputs,2,3,4096,thinking_input="evidence_images")
+            for group in (first,second,third):
                 self.assertEqual(len(group),2)
                 self.assertTrue(all(r["output_token_ids"] for r in group))
             self.assertTrue(all(not r["native_thinking_enabled"] for r in first))
-            self.assertTrue(all(r["native_thinking_enabled"] for r in second))
+            self.assertTrue(all(r["native_thinking_enabled"] for r in second+third))
 
 if __name__=="__main__":
     unittest.main(verbosity=2)
