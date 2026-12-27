@@ -32,6 +32,27 @@ class Tests(unittest.TestCase):
         self.assertEqual(v.parse_output(2,"辨别</think>PA","loop")["status"],"loop_detected")
         self.assertIsNone(v.parse_output(2,"辨别</think>PA","loop")["prediction"])
 
+    def test_chinese_value_check_ignores_keys_units_and_allowed_codes(self):
+        e=evidence()
+        e["bmode"]["other"]="大小约 1.2x2.5 cm；声频 8 MHz"
+        encode=lambda x:"<evidence>"+json.dumps(x,ensure_ascii=False)+"</evidence>"
+        plain=v.parse_output(1,encode(e),"eos")
+        self.assertTrue(plain["language_checked"])
+        self.assertFalse(plain["language_violation"])
+        e["cdfi"]["pattern"]="moderate flow"
+        mixed=v.parse_output(1,encode(e),"eos")
+        self.assertEqual(mixed["status"],"success")
+        self.assertEqual(mixed["language_violation_fields"],["cdfi.pattern"])
+        self.assertIn("moderate flow",mixed["visible_answer"])
+        self.assertEqual(mixed["evidence"]["cdfi"]["pattern"],"moderate flow")
+        chinese=v.parse_output(2,"比较 PA 与 ACC，大小为 20 mm。</think>PA","eos")
+        self.assertFalse(chinese["language_violation"])
+        mixed=v.parse_output(2,"结论是 PA，however 有局限。</think>PA","eos")
+        self.assertEqual(mixed["prediction"],"PA")
+        self.assertEqual(mixed["language_violation_fields"],["native_thinking"])
+        self.assertIn("however",mixed["reasoning"])
+        self.assertFalse(v.parse_output(2,"","eos")["language_checked"])
+
     def test_messages_are_isolated(self):
         row=dict(case_id="101",gland_code="PG",image_path="SECRET_PATH",volume_path="SECRET_FILE",
                  outpatient_text="SECRET_INITIAL",report_text="SECRET_REPORT",subtype="SECRET_TRUTH")
@@ -45,6 +66,7 @@ class Tests(unittest.TestCase):
         self.assertIsInstance(m[0]["content"],str)
         self.assertNotIn("SECRET",repr(m))
         self.assertIn("轮廓规则",repr(m))
+        self.assertIn("WT：沃辛瘤",repr(m));self.assertNotIn("Warthin tumor",repr(m))
         e=evidence();e["bmode"]["other"]="倾向腺样囊性癌"
         with self.assertRaises(ValueError):
             v.classify_messages(e)
