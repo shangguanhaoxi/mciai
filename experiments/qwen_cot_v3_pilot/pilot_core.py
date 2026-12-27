@@ -145,10 +145,31 @@ def clinical(row):
     if fragments:result["other"]="；".join(dict.fromkeys(fragments[:3]))
     return result
 
+_VISUAL_END=re.compile(r"[ \t\r\n]*<\|(?:im_end|endoftext)\|>\Z")
+_VISUAL_FENCE=re.compile(r"\A```(?:json)?[ \t]*\r?\n(.*?)\r?\n```\Z",re.S|re.I)
+_VISUAL_TAG=re.compile(r"\A<evidence>\s*(.*?)\s*</evidence>\Z",re.S)
+
+def unwrap_visual(raw):
+    # Only peel an entire recognized envelope (max one fence and one tag).
+    # No scanning for a JSON-looking substring inside prose or another object.
+    text=_VISUAL_END.sub("",raw.strip(),count=1).strip()
+    seen=set()
+    for _ in range(2):
+        for name,pattern in (("fence",_VISUAL_FENCE),("evidence",_VISUAL_TAG)):
+            m=pattern.fullmatch(text)
+            if m:
+                if name in seen:return None
+                seen.add(name)
+                text=m.group(1).strip()
+                break
+        else:break
+    return text
+
 def parse_visual(raw,finish):
     if finish!="eos":return finish,None
     if "<think>" in raw or "</think>" in raw:return "unexpected_thinking",None
-    e=normalized_json(raw.strip())
+    payload=unwrap_visual(raw)
+    e=normalized_json(payload) if payload is not None else None
     if e is None or set(e)!=set(VISUAL) or any(
             not isinstance(e[g],dict) or set(e[g])!=set(fs) or any(not isinstance(e[g][f],str) for f in fs)
             for g,fs in VISUAL.items()):

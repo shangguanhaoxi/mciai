@@ -1,4 +1,4 @@
-import copy,csv,json,math,os,tempfile,unittest
+import copy,csv,json,math,os,subprocess,sys,tempfile,unittest
 from pathlib import Path
 from unittest.mock import patch
 import pilot_core as q
@@ -93,6 +93,60 @@ class Tests(unittest.TestCase):
         self.assertTrue(q.grade(q.semantics(e),mask)["manual"])
         e=visual();e["bmode"]["other"]="倾向PA"
         self.assertEqual(q.parse_visual(json.dumps(e,ensure_ascii=False),"eos")[0],"diagnostic_or_clinical_leak")
+    def test_whole_fenced_visual_json_accepts_only_real_schema(self):
+        e=visual()
+        e["bmode"].update(lobulation="无",us_margin="清",homogeneity="粗糙",
+                          other="无回声区：可见不规则无回声")
+        e["cdfi"].update(distribution="内及周边",pattern="点、线状",other="")
+        compact=json.dumps(e,ensure_ascii=False,separators=(",",":"))
+        pretty=json.dumps(e,ensure_ascii=False,indent=2)
+        fence=lambda body,tag="json":"```"+tag+"\n"+body+"\n```"
+        for raw in (fence(pretty)+"<|im_end|>",fence(compact)+"\n<|im_end|>",
+                    fence(pretty,"JSON").replace("\n","\r\n")+"<|im_end|>",
+                    "<evidence>"+fence(compact)+"</evidence><|im_end|>",
+                    fence("<evidence>"+compact+"</evidence>")+"<|endoftext|>",
+                    compact+"<|im_end|>"):
+            with self.subTest(raw=raw[:20]):
+                self.assertEqual(q.parse_visual(raw,"eos"),("valid",e))
+        for bad in ("说明："+fence(pretty),fence(pretty)+"诊断：PA",fence(compact)+"\n"+fence(compact),
+                    "<evidence>"+compact,compact+"<|im_end|><|im_end|>",
+                    fence(compact.replace('"shape":"规则"','"shape":"规则","shape":"规则"')),
+                    fence(compact.replace('"shape":"规则"','"shape":null')),
+                    fence(compact.replace('"shape":"规则"','"diagnostic_hint":"规则"')),
+                    fence(compact.replace('"shape":"规则",','')),fence(compact[:-1])):
+            self.assertEqual(q.parse_visual(bad,"eos"),("invalid_format",None))
+        self.assertEqual(q.parse_visual(fence(compact)+"<|im_end|>","max_tokens"),("max_tokens",None))
+        leak=compact.replace("不规则无回声","倾向PA")
+        self.assertEqual(q.parse_visual(fence(leak)+"<|im_end|>","eos"),("diagnostic_or_clinical_leak",None))
+
+    def test_recheck_cli_leaves_raw_and_locks_unchanged(self):
+        with tempfile.TemporaryDirectory() as d:
+            src=Path(d)/"old";src.mkdir()
+            out=Path(d)/"new"
+            payload="```json\n"+json.dumps(visual(),ensure_ascii=False)+"\n```<|im_end|>"
+            raw=[dict(case_id="one",ordinal=j,raw_generation=payload,output_token_ids=[1,2],
+                      status="invalid_format",finish_reason="eos",visual=None) for j in range(1,9)]
+            mask,_=q.mask_for(row("one"));audited=[dict(case_id="one",mask=mask)]
+            raw_path=src/"raw_candidates.jsonl";audit_path=src/"audited.json"
+            pilot.atomic(raw_path,raw,ndjson=True);pilot.atomic(audit_path,audited)
+            pilot.atomic(src/"candidates_lock.json",dict(digest=q.digest(raw),rows=8))
+            pilot.atomic(src/"audit_lock.json",dict(digest=q.digest(audited),candidates=q.digest(raw)))
+            old={p.name:p.read_bytes() for p in src.iterdir()}
+            p=subprocess.run([sys.executable,str(Path(__file__).with_name("recheck_format.py")),
+                            "--raw",str(raw_path),"--audited",str(audit_path),"--out",str(out)],
+                            capture_output=True,text=True,check=True)
+            info=json.loads(p.stdout)
+            self.assertEqual(info["before"],{"invalid_format":8})
+            self.assertEqual(info["after"],{"valid":8})
+            self.assertEqual(info["prefixes"][-1]["V_sum"],8)
+            self.assertEqual(info["prefixes"][-1]["G_sum"],1)
+            self.assertEqual(info["prefixes"][-1]["B_possible_to_score_exams"],0)
+            self.assertEqual(info["B_state"],"not_scored; only distinct verified inputs counted")
+            self.assertEqual({p.name:p.read_bytes() for p in src.iterdir()},old)
+            rr=pilot.readl(out/"reparsed_candidates.jsonl")
+            self.assertTrue(all(x["raw_generation"]==payload and x["output_token_ids"]==[1,2] and
+                                x["finish_reason"]=="eos" for x in rr))
+
     def test_full_pipeline_and_resume(self):
         with tempfile.TemporaryDirectory() as d:
             out=Path(d)
