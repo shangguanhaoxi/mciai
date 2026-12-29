@@ -63,7 +63,7 @@ def parse_output(raw, *, prefilled, finish_reason, arm="formal"):
     lead, _, _ = thought.partition("<evidence>")
     exact_blocks = all(thought.count(f"<{tag}>") == thought.count(f"</{tag}>") == 1 for tag in STAGES[:-1])
     protocol_ok = (bool(think_ok and answer_ok and shape_ok and exact_blocks and visual_ok and clinical_ok and reason_ok)
-                   if arm != "direct" else bool(think_ok and answer_ok and thought.strip() and not PROTOCOL_MARKERS.search(thought)))
+                   if arm != "direct" else bool(think_ok and answer_ok and thought.strip() and not re.search(r"</?answer>", thought)))
     flags = dict(
         early_diagnosis=bool(arm != "direct" and (early_diagnosis(lead) or early_diagnosis(visual) or early_diagnosis(clinical))),
         cross_anatomy=[],

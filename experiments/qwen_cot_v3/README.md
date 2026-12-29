@@ -127,3 +127,45 @@ Official processor tests use paired synthetic NRRD/PNG data and a tiny
 randomly initialized Qwen; they do not claim 9B GPU performance or medical
 accuracy. Full 9B SFT, real-case evaluation, DPO, RL and human review are
 not run by the CPU tests.
+
+## Formal evaluation offline commands
+
+See [the Chinese A–F checklist](EVALUATION_ZH.md) for all measures, denominators
+and human-review requirements. These commands operate on locked run outputs
+without loading a model. External files and review exports remain private.
+
+    R=experiments/qwen_cot_v3/report_v3.py
+    # Register adapters before validation (--preselected 1 if already decided).
+    python "$R" plan --candidate "$ADAPTER1" --candidate "$ADAPTER2" --out "$OUT/plan.json"
+    python "$R" select --manifest "$MANIFEST" --splits "$SPLITS" --plan "$OUT/plan.json" --validation-run "$OUT/val-1" --validation-run "$OUT/val-2" --out "$OUT/selection.json"
+    # Run test using the selected adapter, with run_v3.py infer --frozen "$OUT/selection.json".
+    python "$R" report --manifest "$MANIFEST" --splits "$SPLITS" --validation-run "$VAL" --test-run "$TEST" --frozen "$OUT/selection.json" --blind-review-queue --out "$OUT/formal-report"
+    # Optional D2: independently cache primary validation, seeds +1/+2, and direct control.
+    python "$R" compare --manifest "$MANIFEST" --splits "$SPLITS" --primary "$VAL" --repeat "$VAL_NEXT" --repeat "$VAL_NEXT2" --direct "$VAL_DIRECT" --out "$OUT/paired-report"
+
+Selection uses full-sample Macro-F1, strict success, accuracy and then an
+earlier recorded optimization step, without consulting test. Report generation
+requires a separate output directory and distinguishes a locked full result
+from a provisional incomplete report. For missing results use --allow-partial;
+missing is a provisional FAIL, not an inferred answer.
+
+The report writes separate validation and test metrics, per-class counts,
+confusion matrix, failures, independent evidence-without-answer records,
+field reference denominators, and a source-audit queue. R is partitioned into
+match, clear discordance, omitted/abstained, and review; internal flow does
+not imply negative peripheral flow. Empty image-review fields stay unavailable.
+The private blind key and rationale review files are not suitable for sharing.
+
+For U0–U3, run utility_v3.py with --split train on a locked ten-exam smoke
+cache, then use --scorer-calibration pointing to its result for the default
+validation comparison. A class-concentrated or insufficient training check
+does not establish a valid evaluator. Calibration is a diagnostic screen,
+not proof of validity. Independent human image/claim review, matched lesion
+and control S4 masks require separate inputs. The report_v3.py history command
+accepts a caller-normalized same-split legacy JSONL (case_id, split, truth,
+prediction; prediction is one of five codes or FAIL) and verifies common-case
+labels before a paired comparison. Legacy normalization is not inferred.
+
+Run the synthetic offline A–F tests (no model required):
+
+    python experiments/qwen_cot_v3/test_report_v3.py -v

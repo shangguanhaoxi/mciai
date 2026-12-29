@@ -136,27 +136,52 @@ def main(argv=None):
     ap.add_argument("--splits", type=Path, required=True)
     ap.add_argument("--excluded-cases", type=Path)
     ap.add_argument("--run", type=Path, required=True)
+    ap.add_argument("--split", choices=("train","validation"), default="validation")
+    ap.add_argument("--scorer-calibration", type=Path, help="matching completed train-split scorer diagnostic")
     ap.add_argument("--scorer-model-dir", type=Path, required=True)
     ap.add_argument("--max-prompt", type=positive, default=4096)
     ap.add_argument("--out", type=Path, required=True)
     a = ap.parse_args(argv)
     from runtime_v3 import image_pair
     identity, _, parsed = read_completed(a.run)
-    if identity.get("diagnostic") or identity["config"]["arm"] != "formal" or identity["split"] != "validation":
-        ap.error("U0-U3 diagnosis uses locked formal validation evidence, not a test or debug run")
+    if identity.get("diagnostic") or identity["config"]["arm"] != "formal" or identity["split"] != a.split:
+        ap.error("U0-U3 diagnosis needs locked formal evidence from the selected split")
     idx = {x["case_id"]: x for x in parsed}
     data = load_cohorts(a.manifest, a.splits)
-    cohort = data["validation"]
+    cohort = data[a.split]
+    if a.split == "train":
+        cohort = [r for r in cohort if r["case_id"] in idx]
+        bins = Counter(r["subtype"] for r in cohort)
+        if set(bins)!=set(LABELS) or set(bins.values())!={2}:
+            ap.error("train scorer diagnostic expects the locked two-cases-per-class smoke results")
     seen = identity["config"]["data"]
     if (sha(a.manifest) != seen["manifest_sha256"] or sha(a.splits) != seen["splits_sha256"]
         or (sha(a.excluded_cases) if a.excluded_cases else None) != seen["exclusions_sha256"]
         or set(idx) != {r["case_id"] for r in cohort} or len(idx) != len(parsed)):
         raise ValueError("data/cohort or input-quarantine identity differs from the formal run")
     blocked = exclusions(a, [r for split in data.values() for r in split])
-    config = dict(kind="v3_utility_v1", split="validation", case_ids=list(idx), source_data=seen,
+    config = dict(kind="v3_utility_v2", split=a.split, case_ids=list(idx), source_data=seen,
                   scorer=base_signature(a.scorer_model_dir), scorer_prompt_sha256=digest(CODE_PROMPT),
                   generation_lock=read_json(a.run / "generation_lock.json"),
                   code=code_identity(), deps=dependencies(), max_prompt=a.max_prompt)
+    if a.split == "validation":
+        if not a.scorer_calibration:
+            ap.error("run the train-split scorer diagnostic and pass --scorer-calibration")
+        train_cfg = read_json(a.scorer_calibration / "run.json")
+        cal_lock = read_json(a.scorer_calibration / "scores_lock.json")
+        cal_scores = readl(a.scorer_calibration / "scores.jsonl")
+        if (train_cfg.get("kind") != config["kind"] or train_cfg.get("split") != "train" or
+                len(cal_scores)!=10 or len({r["case_id"] for r in cal_scores})!=10
+                or cal_lock["records"] != 10 or digest(cal_scores)!=cal_lock["scores_digest"]
+                or any(train_cfg.get(k)!=config[k] for k in ("scorer","scorer_prompt_sha256","source_data","max_prompt"))):
+            raise ValueError("scorer did not match the locked ten-case training diagnostic")
+        calibration = aggregate(cal_scores,[r for r in data["train"] if r["case_id"] in set(train_cfg["case_ids"])])
+        if any(calibration.get(k) is None for k in ("n_common","conditions")) or calibration.get("concentrated_predictor_flag") or (
+                any(not v["support"] for v in calibration["conditions"]["U0"]["per_class"].values())):
+            raise ValueError("training diagnostic flagged unsupported or concentrated scores; do not interpret validation utility")
+        config["calibration_lock"] = cal_lock
+    elif a.scorer_calibration:
+        ap.error("--scorer-calibration applies only to the validation pass")
     out = safe_output(a.out)
     records = []
     p = model = choices = None

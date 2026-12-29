@@ -192,7 +192,8 @@ def train(a, rows, blocked):
                     print(json.dumps(progress), flush=True)
             tmp = out / f"checkpoint-{epoch:02d}.partial"
             model.save_pretrained(tmp)
-            atomic(tmp / "v3_training_identity.json", {**info, "epoch": epoch})
+            atomic(tmp / "v3_training_identity.json", {**info, "epoch": epoch,
+                   "optimizer_steps_total": epoch*((len(loader)+a.grad_accum-1)//a.grad_accum)})
             tmp.rename(out / f"checkpoint-{epoch:02d}")
             logs.append({"epoch": epoch, "mean_loss": total / len(ds), "supervised_tokens": dict(counts),
                          "stage_loss": {k: ce_sums[k] / n for k, n in counts.items()}})

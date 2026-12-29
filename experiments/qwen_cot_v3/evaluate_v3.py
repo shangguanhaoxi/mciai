@@ -280,7 +280,23 @@ def diagnostic_summary(records, originals):
     s2 = sum(x["S2"] for x in paired)
     own_s1 = [r["visual_changes"].get("S1") for r in details if r["visual_changes"].get("S1") is not None]
     ref_n = sum(r["s0_palpation_correct"] for r in details)
+    transition = Counter()
+    unknown = {"未提供", "未知", "无法评估", "无法判断", "不可评估", "不适用"}
+    for r in details:
+        start = r["arms"]["S0"]["visual_margin"]
+        for arm in ("S1", "S2", "S3"):
+            if arm not in r["arms"]:
+                transition[f"{arm}_unmatched"] += 1
+                continue
+            stop = r["arms"][arm]["visual_margin"]
+            if start is None or stop is None:
+                transition[f"{arm}_failed_visual_pair"] += 1
+            elif start not in unknown and stop in unknown:
+                transition[f"{arm}_judgment_to_unknown"] += 1
+            elif start in unknown and stop not in unknown:
+                transition[f"{arm}_unknown_to_judgment"] += 1
     return dict(eligible=len(details), paired_n=len(paired), s1_changes=s1, s2_changes=s2,
+                transition_counts=dict(transition),
                 contrast=rate(s1-s2, len(paired)), descriptive_s1_n=len(own_s1),
                 descriptive_s1_changes=sum(own_s1), s0_palpation_recall=rate(ref_n, len(details)),
                 conditional_s1_unprovided=rate(sum(r["s0_palpation_correct"] and r["s1_palpation_unprovided"]
