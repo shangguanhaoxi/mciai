@@ -12,7 +12,7 @@ from data_v3 import COUNTS, LABELS, load_cohorts, sha
 from evaluate_v3 import classification, patient_ci, percentile, rate, score
 from evidence_report_v3 import blind_exports, collect, image_review, normalize, state
 from parse_v3 import parse_output
-from run_v3 import atomic, digest, read_json, readl, safe_output
+from run_v3 import VERSION, atomic, digest, read_json, readl, safe_output
 
 RULE = ["macro_f1","strict_success_rate","accuracy","earlier_optimizer_step"]
 FAIL = "FAIL"
@@ -98,6 +98,8 @@ def point(c,g,p):
     m=classification(pairs)
     m["strict_success_rate"]=sum(a==b and p.get(r["case_id"],{}).get("protocol_ok",False)
                                  for (a,b),r in zip(pairs,c,strict=True))/len(c)
+    m["protocol_count"]=sum(bool(z.get("protocol_ok")) for z in p.values())
+    m["selection_eligible"]=m["valid"]>0 and m["protocol_count"]>0
     m["class_evidence_counts"] = {k: {flag: sum(bool(p.get(r["case_id"],{}).get(flag)) for r in c if r["subtype"]==k)
                                      for flag in ("visual_ok","clinical_ok","evidence_structural_ok")}
                                   for k in LABELS}
@@ -109,6 +111,8 @@ def candidate(path):
     p=read_json(f)
     if p.get("kind")!="fresh_qwen_cot_v3_sft" or p.get("smoke") is not False:
         raise ValueError("not a full fresh V3 LoRA")
+    if p.get("version") != VERSION or p.get("training_mode") != "formal" or p.get("formal_coverage",{}).get("formal_answer_exams",0)<=0:
+        raise ValueError("only repaired formal SFT adapters with reviewed formal answer supervision may be selected")
     h=p.get("hyperparameters",{})
     n,e,m,a=p.get("actual_train_exams"),p.get("epoch"),h.get("microbatch"),h.get("grad_accum")
     step=p.get("optimizer_steps_total")
@@ -141,7 +145,7 @@ def select(p,validation,cohorts,inputs):
     for path in validation:
         run,c,g,z,locked=cache(path,cohorts,inputs)
         now=run["config"]
-        if run["split"]!="validation" or now["arm"]!="formal" or not locked:
+        if run["split"]!="validation" or now["arm"]!="formal" or not locked or now.get("version") != VERSION or now.get("diagnostic_adapter") is not False:
             raise ValueError("weight selection requires a complete formal validation run per candidate")
         if cfg is not None and not match(cfg,now,("adapter",)):
             raise ValueError("validation configs differ beyond weights")
@@ -154,6 +158,8 @@ def select(p,validation,cohorts,inputs):
         if fixed not in found:
             raise ValueError("preselected candidate lacks a validation run")
         winner=found[fixed]
+        if not winner[2]["selection_eligible"]:
+            raise ValueError("preselected candidate has zero legal answers or complete protocols")
     else:
         if len(found)!=len(by):
             raise ValueError("complete all registered validation runs before selection")
@@ -161,8 +167,11 @@ def select(p,validation,cohorts,inputs):
             if x[2]["macro_f1"] is None:
                 raise ValueError("selection needs all five true classes")
             return tuple(x[2][k] for k in RULE[:-1])
-        top=max(perf(x) for x in found.values())
-        tied=[x for x in found.values() if perf(x)==top]
+        eligible=[x for x in found.values() if x[2]["selection_eligible"]]
+        if not eligible:
+            raise ValueError("all candidates have zero legal answers or complete protocols; no automatic selection")
+        top=max(perf(x) for x in eligible)
+        tied=[x for x in eligible if perf(x)==top]
         if len(tied)>1:
             steps=[x[0]["step"] for x in tied]
             if any(type(s) is not int or s<1 for s in steps) or steps.count(min(steps))!=1:
@@ -173,6 +182,7 @@ def select(p,validation,cohorts,inputs):
     return dict(kind="v3_test_selection_v1",version=run["config"]["version"],config=run["config"],
                 chosen_candidate=c["id"],candidate_plan=p,
                 results=[dict(candidate=k,step=a["step"],**{x:m[x] for x in RULE[:-1]},
+                              legal_answers=m["valid"],protocol_count=m["protocol_count"],eligible=m["selection_eligible"],
                               rare_classes={l:{**m["per_class"][l], **m["class_evidence_counts"][l]} for l in ("ACC","BCA","MEC")})
                          for k,(a,_,m,_) in sorted(found.items())],
                 validation_generation=read_json(path/"generation_lock.json"),
