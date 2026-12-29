@@ -2,7 +2,8 @@
 
 Independent Fold 0 experiment. V1, V2 and V3-Pilot code and weights are untouched.
 Start from the **original, locally available Qwen3.5-9B snapshot**; V3 creates a
-new language-only BF16 LoRA and never loads the old checkpoint-02. This is a
+new language-only BF16 LoRA and never loads the old checkpoint-02. The current
+R1 training identity is qwen_cot_v3_r1_single_view, separate from older R1 weights. This is a
 research implementation, not a diagnostic tool.
 
 ## Protocol and training
@@ -18,7 +19,8 @@ research implementation, not a diagnostic tool.
   rewritten. Validation (79/76) is used for selection, and test (80/77)
   requires a frozen validation-run configuration. No labels, reports,
   patient/encounter IDs, gland metadata or paths enter the inference message.
-- Two training views per exam: formal and auxiliary label. Only a nonempty,
+- Exactly one training view per exam (formal Thinking); no separate short
+  classification objective or duplicate view. Only a nonempty,
   independently reviewed train rationale enables the full formal target with
   the true subtype, differential/Thinking/answer closing tags and native EOS.
   The rationale remains in teacher-forced input but is masked by default;
@@ -31,9 +33,8 @@ research implementation, not a diagnostic tool.
   A formal run with zero reviewed formal targets fails before model loading.
   --boundary-only permits the separately labelled diagnostic SFT without
   formal supervision; its adapter cannot be selected/frozen/tested.
-- The auxiliary short classification prompt still predicts the true code only
-  with Thinking disabled. Formal/aux answer losses are tracked separately.
-  Unknown field content remains masked; quotes and punctuation are structure.
+- Subtype loss is computed only on the true code after the formal reasoning
+  context. Unknown field content remains masked; quotes and punctuation are structure.
   Tokens mixing structure with one trusted semantic group are supervised,
   while tokens touching unknown content remain masked. The old and new
   boundaries are audited with the identical original tokenizer and text.
@@ -78,7 +79,7 @@ draft generation is train-only and explicitly unreviewed:
 
 Review the actual images and initial note and record approved evidence and
 reasoning separately in REVIEWED JSONL. Drafts are not accepted as review.
-Without this review, only audit, auxiliary-label diagnosis or the separate
+Without this review, only audit or the separate
 --boundary-only diagnostic training are permitted. Old adapter diagnostics
 use --legacy-diagnostic and are restricted to train/validation. Compare
 --greedy --batch-size 1 vs 32 and --presence-penalty 0 vs 1.5 in separate runs.
@@ -114,9 +115,6 @@ Full 9B efficacy must still be established on held-out validation data.
 
 Optional diagnostics, separate from formal end-to-end scores:
 
-- label-diagnostic uses the exact short auxiliary prompt and complete
-  candidate token-sequence probabilities. It uses only train smoke or
-  validation, never test. For old V3, include --legacy-diagnostic.
 
 - source-diagnostic --split train is for development and --split validation
   evaluates the selected full adapter. It runs greedy S0 original, S1
