@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 import argparse
+import csv
 import fcntl
 import hashlib
 import json
 import math
 import os
+import re
 import subprocess
 from collections import Counter
 from functools import partial
@@ -21,7 +23,8 @@ from generation import DEFAULT_PRESENCE, SAMPLE, loop_config
 from parse_v3 import parse_output
 from run_cot_v1 import atomic, base_identity, dependencies, processor_metadata
 
-VERSION = "qwen_cot_v3_v1"
+VERSION = "qwen_cot_v3_r1"
+LEGACY_VERSION = "qwen_cot_v3_v1"
 KIND = "fresh_qwen_cot_v3_sft"
 
 
@@ -110,6 +113,66 @@ def load_gpu(model_dir, *, adapter=None):
     return processor, model
 
 
+def supervision_coverage(rows, review):
+    counts = {k: {"exams":0, "formal":0, "prefix":0, "aux":0} for k in LABELS}
+    for r in rows:
+        c = counts[r["subtype"]]
+        c["exams"] += 1
+        c["aux"] += 1
+        c["formal" if review.get(r["case_id"], {}).get("differential_reasoning") else "prefix"] += 1
+    return {"by_subtype": counts, "formal_answer_exams":sum(c["formal"] for c in counts.values()),
+            "prefix_exams":sum(c["prefix"] for c in counts.values()),
+            "aux_exams":sum(c["aux"] for c in counts.values())}
+
+
+def supervision_audit(tokenizer, rows, review, *, supervise_reasoning=False):
+    from runtime_v3 import completion_alignment
+    from data_v3 import training_refs
+    result = supervision_coverage(rows, review)
+    roles, by_view, by_boundary = Counter(), {}, {}
+    for ordinal,r in enumerate(rows,1):
+        reviewed = review.get(r["case_id"], {})
+        refs, _ = training_refs(r, reviewed.get("visual"))
+        for kind in ("evidence", "label"):
+            reason = reviewed.get("differential_reasoning") if kind == "evidence" else None
+            try:
+                _,_,a = completion_alignment(tokenizer,r,refs,kind,reason,
+                                             supervise_reasoning=supervise_reasoning)
+            except ValueError as exc:
+                raise ValueError(f"supervision audit failed at train ordinal {ordinal}, {kind}: {exc}") from None
+            view = by_view.setdefault(a["view"], Counter())
+            view.update(a["tokens"])
+            view.update(exams=1, eos=a["supervised_eos"], rationale_context_tokens=a["rationale_context_tokens"])
+            roles.update(a["tokens"])
+            for b in a["boundaries"]:
+                c = by_boundary.setdefault(b["boundary"],Counter())
+                c.update(occurrences=1,tokens=b["tokens"],old_supervised=b["old_supervised"],
+                         new_supervised=b["new_supervised"],old_fully_supervised=int(b["old_supervised"]==b["tokens"]),
+                         new_fully_supervised=int(b["new_supervised"]==b["tokens"]))
+    result.update(tokens=dict(roles), views={k:dict(v) for k,v in by_view.items()},
+                  supervise_reasoning=supervise_reasoning)
+    return result, [dict(boundary=k,**v,old_masked=v["tokens"]-v["old_supervised"],
+                         new_masked=v["tokens"]-v["new_supervised"]) for k,v in sorted(by_boundary.items())]
+
+
+def save_supervision(out, p, rows, review, *, supervise_reasoning=False):
+    audit, boundary = supervision_audit(p.tokenizer,rows,review,supervise_reasoning=supervise_reasoning)
+    atomic(out / "supervision_audit.json",audit)
+    with (out/"boundary_audit.csv").open("x",encoding="utf-8",newline="") as f:
+        w=csv.DictWriter(f,fieldnames=list(boundary[0]))
+        w.writeheader()
+        w.writerows(boundary)
+    return audit
+
+
+def gate_training(rows, review, boundary_only):
+    coverage = supervision_coverage(rows,review)
+    if not boundary_only and coverage["formal_answer_exams"] == 0:
+        raise ValueError("No reviewed formal reasoning: formal_answer_exams=0. Supply --reviewed-train; "
+                         "--boundary-only is an explicitly diagnostic experiment, not a repaired formal SFT.")
+    return coverage
+
+
 def train(a, rows, blocked):
     import torch
     from torch.utils.data import DataLoader
@@ -117,12 +180,19 @@ def train(a, rows, blocked):
     from runtime_v3 import TrainingViews, collate, lora_model, supervised_loss, token_audit
     all_ids = {r["case_id"] for r in rows}
     review = read_review(a.reviewed_train, all_ids)
+    if a.boundary_only:
+        if a.supervise_reasoning:
+            raise ValueError("boundary-only cannot supervise reasoning")
+        review = {k:{"visual":v.get("visual"),"differential_reasoning":None} for k,v in review.items()}
+    selected = balanced_smoke(rows, preferred={k for k,v in review.items() if v.get("differential_reasoning")}) if a.smoke else rows
+    usable = [r for r in selected if r["case_id"] not in blocked]
+    if not usable or set(r["subtype"] for r in usable) != set(LABELS):
+        raise ValueError("input quarantine left fewer than five covered subtypes")
+    coverage = gate_training(usable,review,a.boundary_only)
     out = safe_output(a.out)
     with locked_directory(out):
         if any(p.name != ".lock" for p in out.iterdir()):
             raise ValueError("training output must be an empty new directory; no overwrite or implicit resume")
-        selected = balanced_smoke(rows) if a.smoke else rows
-        usable = [r for r in selected if r["case_id"] not in blocked]
         atomic(out / "input_quarantine.json", {r["case_id"]: blocked[r["case_id"]]
                                               for r in selected if r["case_id"] in blocked})
         if not usable or set(r["subtype"] for r in usable) != set(LABELS):
@@ -132,6 +202,8 @@ def train(a, rows, blocked):
         set_seed(a.seed)
         info = dict(kind=KIND, version=VERSION, data=data_identity(a), base=base_signature(a.model_dir),
                     code=code_identity(), deps=dependencies(), prompt_sha256=sha(a.prompt), smoke=a.smoke,
+                    training_mode="boundary_only" if a.boundary_only else "formal",
+                    supervise_reasoning=a.supervise_reasoning, formal_coverage=coverage,
                     intended_train_exams=len(selected), actual_train_exams=len(usable),
                     actual_train_patients=len({r["patient_id"] for r in usable}),
                     subtype_counts=dict(Counter(r["subtype"] for r in usable)),
@@ -140,11 +212,16 @@ def train(a, rows, blocked):
                     supervision_coverage=evidence_coverage(usable, review), loss_weights=dict(zip(STAGES, WEIGHTS)),
                     hyperparameters={k: getattr(a, k) for k in ("seed", "microbatch", "grad_accum", "max_length",
                                                                 "epochs", "lr", "dropout", "rank", "alpha")})
+        # Audit with the exact tokenizer before loading 9B weights.
+        from transformers import AutoProcessor
+        processor = AutoProcessor.from_pretrained(str(a.model_dir),local_files_only=True)
+        audit = save_supervision(out,processor,usable,review,supervise_reasoning=a.supervise_reasoning)
+        print(json.dumps({"supervision_audit":audit},ensure_ascii=False),flush=True)
         p, base = load_gpu(a.model_dir)
         model, names, targets = lora_model(base, rank=a.rank, alpha=a.alpha, dropout=a.dropout)
-        ds = TrainingViews(usable, p, prompt_text(a.prompt), a.max_length, review)
+        ds = TrainingViews(usable, p, prompt_text(a.prompt), a.max_length, review, supervise_reasoning=a.supervise_reasoning)
         info.update(processor=processor_metadata(p), trainable_names=names, lora_targets=targets,
-                    supervised_token_audit=token_audit(ds), optimizer="AdamW",
+                    supervised_token_audit=token_audit(ds), completion_supervision=audit, optimizer="AdamW",
                     hardware=torch.cuda.get_device_name() if model.get_input_embeddings().weight.is_cuda else "cpu")
         atomic(out / "train_config.json", info)
         print(json.dumps({"train_exams": len(usable), "training_views": len(ds),
@@ -162,10 +239,11 @@ def train(a, rows, blocked):
             opt.zero_grad(set_to_none=True)
             model.train()
             ce_sums, counts = Counter(), Counter()
+            view_logs = {}
             total = 0.0
             for i, cpu in enumerate(loader):
                 b = {k: v.to(device) for k, v in cpu.items()}
-                loss, stats = supervised_loss(model, b)
+                loss, stats, by_view = supervised_loss(model, b, with_views=True)
                 if not torch.isfinite(loss):
                     raise RuntimeError("nonfinite SFT loss")
                 if epoch == 1 and i == 0 and not any(n for n, stats_val in stats.items() if stats_val[1]):
@@ -181,6 +259,13 @@ def train(a, rows, blocked):
                 for stage, (loss_sum, n) in stats.items():
                     ce_sums[stage] += loss_sum
                     counts[stage] += n
+                for name,v in by_view.items():
+                    rec=view_logs.setdefault(name,dict(exams=0,supervised_eos=0,sums=Counter(),counts=Counter()))
+                    rec["exams"]+=v["exams"]
+                    rec["supervised_eos"]+=v["supervised_eos"]
+                    for group,(ls,n) in v["stages"].items():
+                        rec["sums"][group]+=ls
+                        rec["counts"][group]+=n
                 if (i + 1) % a.grad_accum == 0 or i + 1 == len(loader):
                     torch.nn.utils.clip_grad_norm_(params, 1.0, error_if_nonfinite=True)
                     opt.step()
@@ -196,27 +281,38 @@ def train(a, rows, blocked):
                    "optimizer_steps_total": epoch*((len(loader)+a.grad_accum-1)//a.grad_accum)})
             tmp.rename(out / f"checkpoint-{epoch:02d}")
             logs.append({"epoch": epoch, "mean_loss": total / len(ds), "supervised_tokens": dict(counts),
-                         "stage_loss": {k: ce_sums[k] / n for k, n in counts.items()}})
+                         "stage_loss": {k: ce_sums[k] / n for k, n in counts.items()},
+                         "views":{k:dict(exams=v["exams"],supervised_eos=v["supervised_eos"],
+                                         supervised_tokens=dict(v["counts"]),
+                                         stage_loss={g:v["sums"][g]/n for g,n in v["counts"].items()})
+                                   for k,v in view_logs.items()},
+                         "optimizer_steps_total":epoch*((len(loader)+a.grad_accum-1)//a.grad_accum)})
             atomic(out / "training_log.json", logs)
 
 
-def adapter_signature(a, *, allow_smoke=False):
+def adapter_signature(a, *, allow_smoke=False, allow_legacy=False):
     cfg = a.adapter / "v3_training_identity.json"
     if not cfg.is_file():
         raise ValueError("expected a fresh V3 SFT adapter; previous experiment adapters are unsupported")
     doc = read_json(cfg)
-    if (doc.get("version") != VERSION or doc.get("kind") != KIND or doc.get("base") != base_signature(a.model_dir)
+    if (doc.get("version") not in ({VERSION,LEGACY_VERSION} if allow_legacy else {VERSION}) or doc.get("kind") != KIND or doc.get("base") != base_signature(a.model_dir)
         or doc.get("data") != data_identity(a) or doc.get("prompt_sha256") != sha(a.prompt)
         or (doc.get("smoke") and not allow_smoke)):
         raise ValueError("fresh V3 adapter provenance, prompt or cohort does not match")
+    if doc.get("training_mode") == "boundary_only" and getattr(a,"split",None) == "test":
+        raise ValueError("boundary-only diagnostic adapter cannot run the test set")
     return {p.name: sha(p) for p in (cfg, a.adapter / "adapter_model.safetensors", a.adapter / "adapter_config.json")}
 
 
 def config(a, *, allow_smoke=False, arm="formal", diagnostic=False):
+    if getattr(a,"legacy_diagnostic",False) and a.split=="test":
+        raise ValueError("legacy diagnostics cannot access test")
     if not math.isfinite(a.presence_penalty) or a.presence_penalty < 0:
         raise ValueError("presence penalty must be finite and nonnegative")
-    return dict(version=VERSION, base=base_signature(a.model_dir),
-                adapter=adapter_signature(a, allow_smoke=allow_smoke), data=data_identity(a),
+    identity = read_json(a.adapter / "v3_training_identity.json")
+    return dict(version=VERSION, diagnostic_adapter=identity.get("training_mode")!="formal",
+                base=base_signature(a.model_dir),
+                adapter=adapter_signature(a, allow_smoke=allow_smoke, allow_legacy=getattr(a,"legacy_diagnostic",False)), data=data_identity(a),
                 code=code_identity(), deps=dependencies(), prompt_sha256=sha(a.prompt), arm=arm,
                 batch_size=a.batch_size, max_prompt=a.max_prompt, max_new_tokens=a.max_new_tokens, seed=a.seed,
                 decoding=dict(do_sample=False) if diagnostic or a.greedy else SAMPLE,
@@ -269,6 +365,7 @@ def generation_loop(out, entries, run, model_dir, adapter, prompt, *, blocked, d
                     continue
                 if p is None:
                     p, model = load_gpu(model_dir, adapter=adapter)
+                    model.eval()
                 try:
                     item = prepare_prompt(p, row, prompt, cfg["max_prompt"], arm=cfg["arm"])
                 except (OSError, ValueError) as exc:
@@ -326,6 +423,11 @@ def freeze(a):
         lock["parsed_digest"] != digest(readl(validation / "parsed.jsonl"))
     ):
         raise ValueError("only complete, unchanged official V3 validation runs can be frozen")
+    parsed = readl(validation / "parsed.jsonl")
+    if not any(z.get("answer_ok") for z in parsed) or not any(z.get("protocol_ok") for z in parsed):
+        raise ValueError("zero legal answers or complete protocols: refusing to freeze")
+    if r["config"].get("arm")!="formal" or r["config"].get("diagnostic_adapter") is not False:
+        raise ValueError("diagnostic adapter cannot be frozen")
     out = safe_output(a.out)
     if out.exists():
         raise ValueError("freeze lock already exists; will not overwrite")
@@ -335,10 +437,14 @@ def freeze(a):
 
 
 def infer(a, cohort, blocked):
+    if a.require_smoke_pass and (a.split!="train" or a.arm!="formal"):
+        raise ValueError("--require-smoke-pass is only for formal train smoke")
     if a.split == "train":
         cohort = balanced_smoke(cohort)
     cfg = config(a, allow_smoke=a.split == "train", arm=a.arm)
     if a.split == "test":
+        if cfg["diagnostic_adapter"]:
+            raise ValueError("diagnostic adapter cannot enter test")
         if not a.frozen or read_json(a.frozen).get("config") != cfg:
             raise ValueError("test requires a validation-derived freeze lock with exactly this model and configuration")
     elif a.frozen:
@@ -362,8 +468,109 @@ def infer(a, cohort, blocked):
         atomic(out / "protocol_failures.jsonl", [{k: r[k] for k in ("case_id", "split", "status", "stop_stage",
                 "normal_end", "visual_ok", "clinical_ok", "answer_ok", "answer", "evidence_structural_ok")} |
                 {"label": truth[r["case_id"]]} for r in failed], ndjson=True)
+        lookup={r["case_id"]:r for r in g}
+        failure_rows=[]
+        for z in failed:
+            r=lookup[z["case_id"]]
+            t=r["raw_generation"]
+            thought,closing,visible=t.partition("</think>")
+            loop=r.get("loop") or {}
+            failure_rows.append(dict(case_id=z["case_id"],status=z["status"],stop_stage=z["stop_stage"],
+                tokens=r["generated_tokens"],detected_repeat_start=(loop["halt_at_token"]-loop["coverage"] if loop else ""),
+                repeat_period=loop.get("period",""),repeat_cycles=loop.get("cycles",""),
+                missing_think_close=int(not closing),answer_inside_think=int(bool(re.search(r"<answer>\s*(?:ACC|BCA|MEC|PA|WT)\s*</answer>",thought))),
+                answer_open_count=t.count("<answer>"),answer_close_count=t.count("</answer>"),
+                extra_after_answer=int(bool(visible.partition("</answer>")[2].replace("<|im_end|>","").strip())) if "</answer>" in visible else 0,
+                eos=int(r["finish_reason"]=="eos")))
+        columns=("case_id","status","stop_stage","tokens","detected_repeat_start","repeat_period","repeat_cycles",
+                 "missing_think_close","answer_inside_think","answer_open_count","answer_close_count","extra_after_answer","eos")
+        with (out/"generation_failures.csv").open("w",encoding="utf-8",newline="") as f:
+            w=csv.DictWriter(f,fieldnames=columns); w.writeheader(); w.writerows(failure_rows)
         print(json.dumps({"split": a.split, "exams": metrics["exams"], "generation": metrics["generation"],
                           "accuracy": metrics["classification"]["accuracy"]}, ensure_ascii=False), flush=True)
+        if a.split=="train" and a.arm=="formal":
+            counts=metrics["generation"]
+            n=metrics["exams"]
+            gate=dict(exams=n,legal_answers=counts.get("answer_ok",0),protocols=counts.get("protocol_ok",0),
+                      loops=counts.get("loop",0),evidence_complete=counts.get("evidence_structural_ok",0))
+            gate["pass"]=all(gate[k]>=math.ceil(.8*n) for k in ("legal_answers","protocols","evidence_complete")) and gate["loops"]<=math.floor(.2*n)
+            atomic(out/"smoke_gate.json",gate)
+            print(json.dumps({"smoke_gate":gate},ensure_ascii=False),flush=True)
+            if a.require_smoke_pass and not gate["pass"]:
+                raise ValueError("smoke failed: requires >=80% legal answers, protocols, evidence and <=20% loops")
+
+
+def draft_review(a, rows, blocked):
+    """Train-only blind base-model drafts, never marked as reviewed."""
+    # Choose balanced train exams, prefer distinct patients. Label is used
+    # for stratification only and never included in the model message.
+    by = {k:[] for k in LABELS}
+    for r in rows:
+        if r["case_id"] not in blocked:
+            by[r["subtype"]].append(r)
+    if any(len(v)<a.per_class for v in by.values()):
+        raise ValueError("not enough screened train exams in at least one subtype")
+    selected, patients = [], set()
+    for _ in range(a.per_class):
+        for k in LABELS:
+            pick=min(by[k],key=lambda r:(r["patient_id"] in patients,r["case_id"]))
+            by[k].remove(pick)
+            patients.add(pick["patient_id"])
+            selected.append(pick)
+    if not math.isfinite(a.presence_penalty) or a.presence_penalty < 0:
+        raise ValueError("invalid presence penalty")
+    cfg=dict(version=VERSION,base=base_signature(a.model_dir),adapter=None,data=data_identity(a),
+             code=code_identity(),deps=dependencies(),prompt_sha256=sha(a.prompt),arm="formal",
+             batch_size=a.batch_size,max_prompt=a.max_prompt,max_new_tokens=a.max_new_tokens,seed=a.seed,
+             decoding=dict(do_sample=False) if a.greedy else SAMPLE,presence_penalty=a.presence_penalty,
+             loop=loop_config({}),diagnostic_adapter=True)
+    run=dict(split="train",config=cfg,case_ids=[r["case_id"] for r in selected],diagnostic=True,purpose="unreviewed_drafts")
+    out=safe_output(a.out)
+    with locked_directory(out):
+        initialize_run(out,run)
+        records=generation_loop(out,[(input_row(r),"formal") for r in selected],run,a.model_dir,None,
+                                prompt_text(a.prompt),blocked={})
+        lock_outputs(out,records)
+        # Keep even failures for audit; never label a model draft as human reviewed.
+        draft=[dict(case_id=r["case_id"],reviewed=False,visual={k:v for k,v in r["parsed"]["evidence"].items() if k!="clinical"},
+                    differential_reasoning=r["parsed"]["differential_reasoning"],status=r["parsed"]["status"])
+               for r in records]
+        atomic(out/"unreviewed_drafts.jsonl",draft,ndjson=True)
+        atomic(out/"draft_summary.json",dict(exams=len(records),complete=sum(r["parsed"]["protocol_ok"] for r in records),
+                                            statuses=dict(Counter(r["parsed"]["status"] for r in records)),
+                                            reviewed=0,warning="Model drafts. Must be independently reviewed and reconciled before --reviewed-train."))
+        print(json.dumps(read_json(out/"draft_summary.json"),ensure_ascii=False),flush=True)
+
+
+def label_diagnostic(a, rows, blocked):
+    """Score the actual independent SFT classification prompt; no free generation."""
+    from runtime_v3 import image_pair
+    from data_v3 import messages
+    from utility_v3 import sequences, score_messages
+    from evaluate_v3 import classification
+    rows=balanced_smoke(rows) if a.split=="train" else rows
+    cfg=config(a,allow_smoke=a.split=="train",arm="label")
+    out=safe_output(a.out)
+    with locked_directory(out):
+        run=dict(split=a.split,config=cfg,case_ids=[r["case_id"] for r in rows],diagnostic=True,purpose="auxiliary_label_scoring")
+        initialize_run(out,run)
+        p,model=load_gpu(a.model_dir,adapter=a.adapter)
+        choices=sequences(p.tokenizer)
+        records=[]
+        for i,r in enumerate(rows,1):
+            q=input_row(r)
+            if r["case_id"] in blocked:
+                result={"case_id":r["case_id"],"scores":{},"predicted":None}
+            else:
+                scores=score_messages(model,p,messages(q,prompt_text(a.prompt),image_pair(q),"label"),a.max_prompt,choices)
+                result=dict(case_id=r["case_id"],scores=scores,predicted=max(LABELS,key=scores.get))
+            records.append(result)
+            atomic(out/"progress.json",{"completed":i,"total":len(rows)})
+        atomic(out/"label_scores.jsonl",records,ndjson=True)
+        truth={r["case_id"]:r["subtype"] for r in rows}
+        m=classification([(truth[r["case_id"]],r["predicted"]) for r in records])
+        atomic(out/"metrics.json",m)
+        print(json.dumps(m,ensure_ascii=False),flush=True)
 
 
 def source_diagnostic(a, rows, blocked):
@@ -424,15 +631,22 @@ def main(argv=None):
         model(sub)
         sub.add_argument("--adapter", type=Path, required=True)
         sub.add_argument("--batch-size", type=positive, default=1)
-        sub.add_argument("--max-new-tokens", type=positive, default=4192)
+        sub.add_argument("--max-new-tokens", type=positive, default=4096)
         sub.add_argument("--max-prompt", type=positive, default=4096)
         sub.add_argument("--presence-penalty", type=float, default=DEFAULT_PRESENCE)
         sub.add_argument("--greedy", action="store_true")
+        sub.add_argument("--legacy-diagnostic",action="store_true",help="read old V3 adapter on train/validation only")
     check = p.add_parser("preflight", help="cohort/schema/weak-reference audit, no weights")
     common(check)
     t = p.add_parser("train", help="fresh language-only BF16 LoRA")
     model(t)
     t.add_argument("--reviewed-train", type=Path)
+    t.add_argument("--boundary-only",action="store_true",help="diagnostic prefix+aux training; cannot freeze/test")
+    t.add_argument("--supervise-reasoning",action="store_true",help="unmask reviewed rationale; default mask正文")
+    au=p.add_parser("audit-supervision",help="train-only tokenizer audit, no weights or GPU")
+    model(au)
+    au.add_argument("--reviewed-train", type=Path)
+    au.add_argument("--supervise-reasoning",action="store_true")
     t.add_argument("--smoke", action="store_true")
     t.add_argument("--microbatch", type=positive, default=1)
     t.add_argument("--grad-accum", type=positive, default=8)
@@ -443,11 +657,23 @@ def main(argv=None):
     t.add_argument("--dropout", type=float, default=0.05)
     t.add_argument("--lr", type=float, default=1e-4)
     t.add_argument("--log-every", type=positive, default=10)
+    dr=p.add_parser("review-drafts",help="base Qwen train-only draft generation; never a reviewed target")
+    model(dr)
+    dr.add_argument("--per-class",type=positive,default=2)
+    dr.add_argument("--batch-size",type=positive,default=4)
+    dr.add_argument("--max-new-tokens",type=positive,default=4096)
+    dr.add_argument("--max-prompt",type=positive,default=4096)
+    dr.add_argument("--presence-penalty",type=float,default=DEFAULT_PRESENCE)
+    dr.add_argument("--greedy",action="store_true")
+    ld=p.add_parser("label-diagnostic",help="old/new adapter label-only probability diagnostic; no test")
+    generation(ld)
+    ld.add_argument("--split",choices=("train","validation"),default="train")
     i = p.add_parser("infer", help="10-exam train smoke, validation, or locked test")
     generation(i)
     i.add_argument("--split", required=True, choices=("train", "validation", "test"))
     i.add_argument("--arm", choices=("formal", "direct"), default="formal")
     i.add_argument("--frozen", type=Path)
+    i.add_argument("--require-smoke-pass",action="store_true")
     d = p.add_parser("source-diagnostic", help="paired S0-S3, greedy with evidence stop")
     generation(d)
     d.add_argument("--split", choices=("train", "validation"), default="train")
@@ -460,7 +686,7 @@ def main(argv=None):
     if hasattr(a, "seed") and not (0 <= a.seed < 2**32):
         cli.error("--seed must be a nonnegative 32-bit integer")
     data = load_cohorts(a.manifest, a.splits)
-    selected = data[a.split] if a.cmd in ("infer", "source-diagnostic") else data["train"]
+    selected = data[a.split] if a.cmd in ("infer", "source-diagnostic", "label-diagnostic") else data["train"]
     blocked = exclusions(a, [r for rows in data.values() for r in rows])
     if a.cmd == "preflight":
         from model_data import image_pair
@@ -480,12 +706,25 @@ def main(argv=None):
               weak_evidence_coverage=evidence_coverage([r for r in selected if r["case_id"] not in blocked], {}),
               train_image_sizes={str(k): v for k, v in sizes.items()},
               note="Image pairing verified; burned-in identifying/label text requires an independent local review." ))
+    elif a.cmd == "audit-supervision":
+        from transformers import AutoProcessor
+        out=safe_output(a.out)
+        out.mkdir(parents=True,exist_ok=False)
+        review=read_review(a.reviewed_train,{r["case_id"] for r in selected})
+        proc=AutoProcessor.from_pretrained(str(a.model_dir),local_files_only=True)
+        audit=save_supervision(out,proc,[r for r in selected if r["case_id"] not in blocked],review,
+                               supervise_reasoning=a.supervise_reasoning)
+        print(json.dumps(audit,ensure_ascii=False),flush=True)
     elif a.cmd == "train":
         train(a, selected, blocked)
     elif a.cmd == "infer":
         infer(a, selected, blocked)
     elif a.cmd == "source-diagnostic":
         source_diagnostic(a, selected, blocked)
+    elif a.cmd == "review-drafts":
+        draft_review(a, selected, blocked)
+    elif a.cmd == "label-diagnostic":
+        label_diagnostic(a, selected, blocked)
 
 
 if __name__ == "__main__":
