@@ -29,6 +29,12 @@ LEGACY_VERSIONS = {"qwen_cot_v3_v1", "qwen_cot_v3_r1", "qwen_cot_v3_r1_single_vi
 KIND = "fresh_qwen_cot_v3_sft"
 INFERENCE_PROMPT=PROMPT  # a single canonical prompt for new train and formal inference
 FORMAL_PROTOCOL="single_native_thinking_evidence_reason_answer_v1"
+VISIBLE_PROTOCOL="single_visible_evidence_reason_answer_v1"
+VISIBLE_FREEZE="locked_visible_cot_comparison_v1"
+VISIBLE_VALIDATION_COMMIT="4fa610ba62b7f0e74a3a5405112787d3d849e6e3"
+VISIBLE_VALIDATION_CODE_DIGEST="deff61aad58b47e232da598c3311e8585c14258716afbe7dbae4bf4f6ac32e78"
+# The migration changes only CLI/lock plumbing and its tests, not generation.
+VISIBLE_MIGRATION_FILES={"qwen_cot_v3/run_v3.py","qwen_cot_v3/test_v3.py"}
 
 
 def read_json(path):
@@ -310,9 +316,12 @@ def adapter_signature(a, *, allow_smoke=False, allow_legacy=False):
 
 def evidence_prefill(a):
     if getattr(a,"arm",None) == "visible-cot":
-        if (a.split not in ("train","validation") or getattr(a,"frozen",None)
-                or getattr(a,"require_smoke_pass",False) or getattr(a,"legacy_diagnostic",False)):
-            raise ValueError("visible-cot is a current-adapter train/validation diagnostic only")
+        frozen=getattr(a,"frozen",None)
+        if a.split=="test" and not frozen:
+            raise ValueError("visible-cot test requires its complete validation freeze lock")
+        if ((a.split!="test" and frozen) or getattr(a,"require_smoke_pass",False)
+                or getattr(a,"legacy_diagnostic",False)):
+            raise ValueError("visible-cot requires a current adapter and separate validation/test workflow")
     if not getattr(a,"prefill_evidence",False):
         return ""
     if a.split not in ("train","validation") or a.arm!="formal" or getattr(a,"frozen",None):
@@ -337,7 +346,7 @@ def config(a, *, allow_smoke=False, arm="formal", diagnostic=False):
                 decoding=dict(do_sample=False) if diagnostic or a.greedy else SAMPLE,
                 presence_penalty=a.presence_penalty, loop=loop_config({}),
                 input_pairing="native image pair, no gland_code or offline references",
-                formal_protocol="single_visible_evidence_reason_answer_v1" if arm=="visible-cot" else FORMAL_PROTOCOL,
+                formal_protocol=VISIBLE_PROTOCOL if arm=="visible-cot" else FORMAL_PROTOCOL,
                 **(dict(native_thinking=False,diagnostic_mode="visible_cot") if arm=="visible-cot" else {}),
                 inference_prompt_sha256=sha(a.prompt),
                 **(dict(provided_prefix=supplied,generated_budget_rule="new_tokens_only_excludes_provided_prefix")
@@ -442,7 +451,74 @@ def lock_outputs(out, records):
     return generation, parsed
 
 
+def compatible_visible_source(source, target):
+    if source==target:
+        return True
+    if source.get("commit")!=VISIBLE_VALIDATION_COMMIT or digest(source)!=VISIBLE_VALIDATION_CODE_DIGEST:
+        return False
+    def stable(code):
+        return {k:v for k,v in code["files"].items() if k not in VISIBLE_MIGRATION_FILES}
+    return stable(source)==stable(target)
+
+
+def visible_config_ok(cfg):
+    return (cfg.get("version")==VERSION and cfg.get("arm")=="visible-cot"
+            and cfg.get("formal_protocol")==VISIBLE_PROTOCOL and cfg.get("native_thinking") is False
+            and cfg.get("diagnostic_mode")=="visible_cot" and cfg.get("diagnostic_adapter") is False
+            and "provided_prefix" not in cfg and "generated_budget_rule" not in cfg
+            and cfg.get("prompt_sha256")==cfg.get("inference_prompt_sha256")==sha(PROMPT))
+
+
+def freeze_visible(a):
+    if not a.manifest or not a.splits:
+        raise ValueError("visible-cot freeze requires --manifest and --splits")
+    val=a.validation_run
+    run=read_json(val/"run.json")
+    cfg=run["config"]
+    if (run.get("split")!="validation" or run.get("diagnostic") is not True
+            or run.get("test_freeze_sha256") is not None or not visible_config_ok(cfg)
+            or not compatible_visible_source(cfg.get("code",{}),code_identity())
+            or cfg.get("data")!=data_identity(a)):
+        raise ValueError("not a compatible visible-cot validation run")
+    n=COUNTS["validation"][0]
+    expected=[r["case_id"] for r in load_cohorts(a.manifest,a.splits)["validation"]]
+    gen,parsed=(readl(val/f) for f in ("generations.jsonl","parsed.jsonl"))
+    locked=read_json(val/"generation_lock.json")
+    m=read_json(val/"metrics.json")
+    if (len(expected)!=n or len(set(expected))!=n or run.get("case_ids")!=expected
+            or m.get("exams")!=n or m.get("split")!="validation" or m.get("arm")!="visible-cot"
+            or m.get("native_thinking") is not False or m.get("diagnostic")!="visible_cot"
+            or locked!={"records":n,"generation_digest":digest(gen),"parsed_digest":digest(parsed)}
+            or any([row.get("case_id") for row in arr]!=expected or any(
+                row.get("split")!="validation" or row.get("condition")!="visible-cot" for row in arr)
+                for arr in (gen,parsed))
+            or any(row.get("prefilled") is not False or "provided_prefix" in row
+                   or "provided_prefix_token_ids" in row or "provided_prefix_tokens" in row for row in gen)):
+        raise ValueError("visible-cot freeze requires all 79 unchanged locked validation records")
+    out=safe_output(a.out)
+    if out.exists():
+        raise ValueError("freeze lock already exists; will not overwrite")
+    atomic(out,{"version":VERSION,"kind":VISIBLE_FREEZE,"config":cfg,"validation_generation":locked,
+                "validation_metrics_sha256":sha(val/"metrics.json"),"validation_run_sha256":sha(val/"run.json"),
+                "metrics_version":1,"planned_test_exams":COUNTS["test"][0]})
+
+
+def require_visible_lock(frozen, cfg):
+    doc=read_json(frozen)
+    source=doc.get("config",{})
+    except_code=lambda d:{k:v for k,v in d.items() if k!="code"}
+    if (doc.get("version")!=VERSION or doc.get("kind")!=VISIBLE_FREEZE
+            or doc.get("planned_test_exams")!=COUNTS["test"][0]
+            or doc.get("validation_generation",{}).get("records")!=COUNTS["validation"][0]
+            or not visible_config_ok(source) or not visible_config_ok(cfg)
+            or not compatible_visible_source(source.get("code",{}),cfg["code"])
+            or except_code(source)!=except_code(cfg)):
+        raise ValueError("visible-cot test requires exactly the locked validation configuration")
+
+
 def freeze(a):
+    if getattr(a,"arm","formal")=="visible-cot":
+        return freeze_visible(a)
     validation = a.validation_run
     r = read_json(validation / "run.json")
     lock = read_json(validation / "generation_lock.json")
@@ -477,7 +553,9 @@ def infer(a, cohort, blocked):
     if a.split == "test":
         if cfg["diagnostic_adapter"]:
             raise ValueError("diagnostic adapter cannot enter test")
-        if not a.frozen or read_json(a.frozen).get("config") != cfg:
+        if a.arm=="visible-cot":
+            require_visible_lock(a.frozen,cfg)
+        elif not a.frozen or read_json(a.frozen).get("config") != cfg:
             raise ValueError("test requires a validation-derived freeze lock with exactly this model and configuration")
     elif a.frozen:
         raise ValueError("a test freeze lock is only used with --split test")
@@ -685,6 +763,10 @@ def main(argv=None):
     f = p.add_parser("freeze", help="record completed validation configuration for a later test run")
     f.add_argument("--validation-run", type=Path, required=True)
     f.add_argument("--out", type=Path, required=True)
+    f.add_argument("--arm", choices=("formal","visible-cot"), default="formal")
+    f.add_argument("--manifest",type=Path,help="required for visible-cot")
+    f.add_argument("--splits",type=Path,help="required for visible-cot")
+    f.add_argument("--excluded-cases",type=Path,help="same exclusions manifest, if used at validation")
     a = cli.parse_args(argv)
     if hasattr(a,"prompt") and sha(a.prompt)!=sha(PROMPT):
         cli.error("provide the approved native prompt unchanged; training and inference share it")

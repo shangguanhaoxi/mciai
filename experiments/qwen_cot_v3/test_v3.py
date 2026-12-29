@@ -58,7 +58,7 @@ class ContractTests(unittest.TestCase):
                  "--adapter","missing","--out","unused","--split","test","--arm","visible-cot"],
                 capture_output=True,text=True)
         self.assertNotEqual(cli.returncode,0)
-        self.assertIn("train/validation diagnostic only",cli.stderr)
+        self.assertIn("requires its complete validation freeze lock",cli.stderr)
         self.assertNotIn("FileNotFoundError",cli.stderr)
         text=complete().replace("</think>","")
         parse=lambda x,finish="eos":parse_output(x,prefilled=False,finish_reason=finish,arm="visible-cot")
@@ -70,6 +70,92 @@ class ContractTests(unittest.TestCase):
         self.assertFalse(parse(text+"杂项")["answer_ok"])
         self.assertFalse(parse(text,"max_new_tokens")["answer_ok"])
         self.assertFalse(parse(text.replace("<differential_reasoning>",""))["protocol_ok"])
+
+    def test_visible_historical_freeze_and_locked_test_entry(self):
+        from unittest.mock import patch
+        from run_v3 import (main, code_identity, data_identity, digest, require_visible_lock,
+                            VISIBLE_PROTOCOL, COUNTS, read_json, KIND, adapter_signature)
+        from data_v3 import PROMPT, sha
+        with TemporaryDirectory() as d:
+            root=Path(d)
+            rows={}
+            for split,(n,np) in COUNTS.items():
+                rows[split]=[row(f"{split}{i}",f"{split}P{i%np}") for i in range(n)]
+            m=root/"manifest.csv"; sp=root/"splits.json"
+            records=[r for group in rows.values() for r in group]
+            with m.open("w",encoding="utf-8",newline="") as f:
+                w=csv.DictWriter(f,fieldnames=list(records[0])); w.writeheader(); w.writerows(records)
+            atomic(sp,{"folds":{"0":{f"{k}_case_ids":[r["case_id"] for r in v] for k,v in rows.items()}}})
+            out=root/"validation"; out.mkdir()
+            target=root/"visible_lock.json"
+            data=data_identity(SimpleNamespace(manifest=m,splits=sp,excluded_cases=None))
+            deps={"fixture":"cpu"}
+            base={"fixture":"base"}
+            adapter=root/"checkpoint-03"; adapter.mkdir()
+            args=SimpleNamespace(adapter=adapter,model_dir=root,prompt=PROMPT,split="validation")
+            atomic(adapter/"v3_training_identity.json",dict(kind=KIND,version=VERSION,base=base,data=data,
+                prompt_sha256=sha(PROMPT),smoke=False,training_mode="formal",training_views_per_exam=1))
+            (adapter/"adapter_config.json").write_text("{}")
+            (adapter/"adapter_model.safetensors").write_bytes(b"synthetic")
+            with patch("run_v3.base_signature",return_value=base),patch("run_v3.data_identity",return_value=data):
+                sig=adapter_signature(args)
+            old_code=json.loads("{\"files\":{\"qwen_cot_v3/audit_v3.py\":\"a2aa8ffe2b1000d2264bd6688271e8ca38b1c01a475b6af0627399956dbc7842\",\"qwen_cot_v3/data_v3.py\":\"720334ac147e56b31a64c9375fe484f1be8425f79fab93ca6f5ae50fe5e0534f\",\"qwen_cot_v3/evaluate_v3.py\":\"decded30e7356d7ae20ab7dea9955b81287f56b4adfb81b2db0f88082f9495df\",\"qwen_cot_v3/evidence_report_v3.py\":\"2da61559cb52d028b98eefc93b91306ae266c617e3bd29477306b79343d68e1c\",\"qwen_cot_v3/parse_v3.py\":\"c08205b8b977a5d1a582c3a44bb88965bdc6e16559cc9f5cc55c4d74ca2f31b6\",\"qwen_cot_v3/report_v3.py\":\"73d3afd0f6db911bc69e9bc02025da36eb6087e63b5ea5c559874f0b45478e1d\",\"qwen_cot_v3/run_v3.py\":\"d39d7f1dc7f0cd6c097e7d7d7fcce3cbd4b7c67a5e76c7cdfeba88bbce6b618e\",\"qwen_cot_v3/runtime_v3.py\":\"eed4ac94db586cc953c57ec9dd2b53021033e5b4458ecb88e5a53b3174be66a2\",\"qwen_cot_v3/test_report_v3.py\":\"6a3af18ee4f591fdef4e94327c0fbe32a6c0058bdb673132104ce21f85640a2e\",\"qwen_cot_v3/test_v3.py\":\"4434a4da641f0e32cb1c5e052dcb96a737b59b55bac25dc82c6e7f7e9cea279c\",\"qwen_cot_v3/utility_v3.py\":\"bcd1520ff7b467e1fe8192d78114bc380942ad11531ed06a58ca1b4f858feb08\",\"qwen_cot_v1/contract.py\":\"d60aa5e7e6b4885b7e3ec06b00ebcf2dd635c4b64f127a35a3ddd23f851cb1c3\",\"qwen_cot_v1/generation.py\":\"08e3d9700edadadcad823f268dd759ff3d21691df33638c024b4801af78b0b71\",\"qwen_cot_v1/metrics.py\":\"49f64061c7aa3a5008cbe04a759df37d644e3b2877c0bbda4e0ae574b76983d8\",\"qwen_cot_v1/model_data.py\":\"fa9bc70b6e5a7f84bd69e4abca70192fa0fcfbcc03251a874ae3dccfdce24175\",\"qwen_cot_v1/run_cot_v1.py\":\"3869640bb85d2501e3212b112068ae1499f1b6929bf5cc13cb2c0d0bdcdcae6e\",\"qwen35_baseline/dual_image_io.py\":\"b3c2bdd144e5daf2503ac9eae83e0d6a0cb14baced2c25b9111db799105a8886\",\"qwen35_baseline/finetune_config.py\":\"0dc56826d78a7f6b7039bb70ff61e6084009fb5028b25b45797966fad17654b2\",\"qwen35_baseline/model_utils.py\":\"eefeb2fcc52ad0c8d81023962c8aaa728e1ea1390dd6773bf7cbdd035912a93c\"},\"commit\":\"4fa610ba62b7f0e74a3a5405112787d3d849e6e3\"}")
+            from generation import SAMPLE, DEFAULT_PRESENCE, loop_config
+            cfg=dict(version=VERSION,diagnostic_adapter=False,base=base,adapter=sig,data=data,code=old_code,
+                deps=deps,prompt_sha256=sha(PROMPT),arm="visible-cot",batch_size=32,max_prompt=4096,
+                max_new_tokens=4096,seed=42,decoding=SAMPLE,presence_penalty=DEFAULT_PRESENCE,
+                loop=loop_config({}),input_pairing="native image pair, no gland_code or offline references",
+                formal_protocol=VISIBLE_PROTOCOL,native_thinking=False,diagnostic_mode="visible_cot",
+                inference_prompt_sha256=sha(PROMPT))
+            ids=[r["case_id"] for r in rows["validation"]]
+            run=dict(split="validation",diagnostic=True,test_freeze_sha256=None,case_ids=ids,config=cfg)
+            raw=complete().replace("</think>","")
+            def fake_records(cases, split):
+                return [dict(case_id=cid,condition="visible-cot",split=split,raw_generation=raw,
+                             finish_reason="eos",prefilled=False,generated_tokens=1,
+                             parsed=parse_output(raw,prefilled=False,finish_reason="eos",arm="visible-cot"))
+                        for cid in cases]
+            val=fake_records(ids,"validation")
+            lock_outputs(out,val)
+            atomic(out/"metrics.json",dict(exams=79,split="validation",arm="visible-cot",
+                                           native_thinking=False,diagnostic="visible_cot"))
+            cmd=["freeze","--arm","visible-cot","--manifest",str(m),"--splits",str(sp),
+                 "--validation-run",str(out),"--out",str(target)]
+            for altered in (dict(run,case_ids=ids[:-1]),
+                            dict(run,config=dict(cfg,provided_prefix="<evidence>")),
+                            dict(run,config=dict(cfg,formal_protocol="old_two_stage")),
+                            dict(run,config=dict(cfg,code=dict(old_code,commit="fork")))):
+                atomic(out/"run.json",altered)
+                with self.assertRaises(ValueError):
+                    main(cmd)
+                self.assertFalse(target.exists())
+            atomic(out/"run.json",run)
+            generations=out/"generations.jsonl"
+            original=generations.read_bytes()
+            generations.write_bytes(original.replace(b'"visible-cot"',b'"direct"',1))
+            with self.assertRaisesRegex(ValueError,"79 unchanged"):
+                main(cmd)
+            generations.write_bytes(original)
+            main(cmd)
+            self.assertEqual(read_json(target)["config"],cfg)
+            this_code=code_identity()
+            current=dict(cfg,code=this_code)
+            for bad in (dict(current,seed=99),dict(current,adapter={"other":"checkpoint"}),
+                        dict(current,decoding={"do_sample":False})):
+                with self.assertRaisesRegex(ValueError,"locked validation configuration"):
+                    require_visible_lock(target,bad)
+            infer=["infer","--arm","visible-cot","--split","test","--manifest",str(m),"--splits",str(sp),
+                   "--model-dir",str(root),"--adapter",str(adapter),"--batch-size","32",
+                   "--frozen",str(target),"--out",str(root/"test")]
+            test_rows=fake_records([r["case_id"] for r in rows["test"]],"test")
+            with patch("run_v3.base_signature",return_value=base),patch("run_v3.dependencies",return_value=deps), \
+                 patch("run_v3.generation_loop",return_value=test_rows) as generate:
+                main(infer)
+                self.assertEqual(len(generate.call_args.args[1]),80)
+            metrics=read_json(root/"test"/"metrics.json")
+            self.assertEqual(metrics["exams"],80)
+            self.assertEqual(metrics["diagnostic"],"visible_cot")
+            self.assertFalse(metrics["native_thinking"])
 
     def dataset(self, out, rows):
         m = out / "manifest.csv"
