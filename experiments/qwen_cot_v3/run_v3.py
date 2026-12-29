@@ -23,8 +23,8 @@ from generation import DEFAULT_PRESENCE, SAMPLE, loop_config
 from parse_v3 import parse_output
 from run_cot_v1 import atomic, base_identity, dependencies, processor_metadata
 
-VERSION = "qwen_cot_v3_r1"
-LEGACY_VERSION = "qwen_cot_v3_v1"
+VERSION = "qwen_cot_v3_r1_single_view"
+LEGACY_VERSIONS = {"qwen_cot_v3_v1", "qwen_cot_v3_r1"}
 KIND = "fresh_qwen_cot_v3_sft"
 
 
@@ -114,15 +114,14 @@ def load_gpu(model_dir, *, adapter=None):
 
 
 def supervision_coverage(rows, review):
-    counts = {k: {"exams":0, "formal":0, "prefix":0, "aux":0} for k in LABELS}
+    counts = {k: {"exams":0, "formal":0, "prefix":0} for k in LABELS}
     for r in rows:
         c = counts[r["subtype"]]
         c["exams"] += 1
-        c["aux"] += 1
         c["formal" if review.get(r["case_id"], {}).get("differential_reasoning") else "prefix"] += 1
     return {"by_subtype": counts, "formal_answer_exams":sum(c["formal"] for c in counts.values()),
             "prefix_exams":sum(c["prefix"] for c in counts.values()),
-            "aux_exams":sum(c["aux"] for c in counts.values())}
+            "training_views":len(rows)}
 
 
 def supervision_audit(tokenizer, rows, review, *, supervise_reasoning=False):
@@ -133,8 +132,8 @@ def supervision_audit(tokenizer, rows, review, *, supervise_reasoning=False):
     for ordinal,r in enumerate(rows,1):
         reviewed = review.get(r["case_id"], {})
         refs, _ = training_refs(r, reviewed.get("visual"))
-        for kind in ("evidence", "label"):
-            reason = reviewed.get("differential_reasoning") if kind == "evidence" else None
+        for kind in ("evidence",):
+            reason = reviewed.get("differential_reasoning")
             try:
                 _,_,a = completion_alignment(tokenizer,r,refs,kind,reason,
                                              supervise_reasoning=supervise_reasoning)
@@ -203,6 +202,7 @@ def train(a, rows, blocked):
         info = dict(kind=KIND, version=VERSION, data=data_identity(a), base=base_signature(a.model_dir),
                     code=code_identity(), deps=dependencies(), prompt_sha256=sha(a.prompt), smoke=a.smoke,
                     training_mode="boundary_only" if a.boundary_only else "formal",
+                    training_views_per_exam=1,
                     supervise_reasoning=a.supervise_reasoning, formal_coverage=coverage,
                     intended_train_exams=len(selected), actual_train_exams=len(usable),
                     actual_train_patients=len({r["patient_id"] for r in usable}),
@@ -295,7 +295,7 @@ def adapter_signature(a, *, allow_smoke=False, allow_legacy=False):
     if not cfg.is_file():
         raise ValueError("expected a fresh V3 SFT adapter; previous experiment adapters are unsupported")
     doc = read_json(cfg)
-    if (doc.get("version") not in ({VERSION,LEGACY_VERSION} if allow_legacy else {VERSION}) or doc.get("kind") != KIND or doc.get("base") != base_signature(a.model_dir)
+    if (doc.get("version") not in ({VERSION,*LEGACY_VERSIONS} if allow_legacy else {VERSION}) or doc.get("kind") != KIND or doc.get("base") != base_signature(a.model_dir)
         or doc.get("data") != data_identity(a) or doc.get("prompt_sha256") != sha(a.prompt)
         or (doc.get("smoke") and not allow_smoke)):
         raise ValueError("fresh V3 adapter provenance, prompt or cohort does not match")
@@ -310,7 +310,7 @@ def config(a, *, allow_smoke=False, arm="formal", diagnostic=False):
     if not math.isfinite(a.presence_penalty) or a.presence_penalty < 0:
         raise ValueError("presence penalty must be finite and nonnegative")
     identity = read_json(a.adapter / "v3_training_identity.json")
-    return dict(version=VERSION, diagnostic_adapter=identity.get("training_mode")!="formal",
+    return dict(version=VERSION, diagnostic_adapter=(identity.get("training_mode")!="formal" or identity.get("version")!=VERSION or identity.get("training_views_per_exam")!=1),
                 base=base_signature(a.model_dir),
                 adapter=adapter_signature(a, allow_smoke=allow_smoke, allow_legacy=getattr(a,"legacy_diagnostic",False)), data=data_identity(a),
                 code=code_identity(), deps=dependencies(), prompt_sha256=sha(a.prompt), arm=arm,
@@ -542,37 +542,6 @@ def draft_review(a, rows, blocked):
         print(json.dumps(read_json(out/"draft_summary.json"),ensure_ascii=False),flush=True)
 
 
-def label_diagnostic(a, rows, blocked):
-    """Score the actual independent SFT classification prompt; no free generation."""
-    from runtime_v3 import image_pair
-    from data_v3 import messages
-    from utility_v3 import sequences, score_messages
-    from evaluate_v3 import classification
-    rows=balanced_smoke(rows) if a.split=="train" else rows
-    cfg=config(a,allow_smoke=a.split=="train",arm="label")
-    out=safe_output(a.out)
-    with locked_directory(out):
-        run=dict(split=a.split,config=cfg,case_ids=[r["case_id"] for r in rows],diagnostic=True,purpose="auxiliary_label_scoring")
-        initialize_run(out,run)
-        p,model=load_gpu(a.model_dir,adapter=a.adapter)
-        choices=sequences(p.tokenizer)
-        records=[]
-        for i,r in enumerate(rows,1):
-            q=input_row(r)
-            if r["case_id"] in blocked:
-                result={"case_id":r["case_id"],"scores":{},"predicted":None}
-            else:
-                scores=score_messages(model,p,messages(q,prompt_text(a.prompt),image_pair(q),"label"),a.max_prompt,choices)
-                result=dict(case_id=r["case_id"],scores=scores,predicted=max(LABELS,key=scores.get))
-            records.append(result)
-            atomic(out/"progress.json",{"completed":i,"total":len(rows)})
-        atomic(out/"label_scores.jsonl",records,ndjson=True)
-        truth={r["case_id"]:r["subtype"] for r in rows}
-        m=classification([(truth[r["case_id"]],r["predicted"]) for r in records])
-        atomic(out/"metrics.json",m)
-        print(json.dumps(m,ensure_ascii=False),flush=True)
-
-
 def source_diagnostic(a, rows, blocked):
     cfg = config(a, diagnostic=True)
     entries, originals, excluded = [], {}, {}
@@ -641,7 +610,7 @@ def main(argv=None):
     t = p.add_parser("train", help="fresh language-only BF16 LoRA")
     model(t)
     t.add_argument("--reviewed-train", type=Path)
-    t.add_argument("--boundary-only",action="store_true",help="diagnostic prefix+aux training; cannot freeze/test")
+    t.add_argument("--boundary-only",action="store_true",help="diagnostic prefix-only training; cannot freeze/test")
     t.add_argument("--supervise-reasoning",action="store_true",help="unmask reviewed rationale; default mask正文")
     au=p.add_parser("audit-supervision",help="train-only tokenizer audit, no weights or GPU")
     model(au)
@@ -665,9 +634,6 @@ def main(argv=None):
     dr.add_argument("--max-prompt",type=positive,default=4096)
     dr.add_argument("--presence-penalty",type=float,default=DEFAULT_PRESENCE)
     dr.add_argument("--greedy",action="store_true")
-    ld=p.add_parser("label-diagnostic",help="old/new adapter label-only probability diagnostic; no test")
-    generation(ld)
-    ld.add_argument("--split",choices=("train","validation"),default="train")
     i = p.add_parser("infer", help="10-exam train smoke, validation, or locked test")
     generation(i)
     i.add_argument("--split", required=True, choices=("train", "validation", "test"))
@@ -686,7 +652,7 @@ def main(argv=None):
     if hasattr(a, "seed") and not (0 <= a.seed < 2**32):
         cli.error("--seed must be a nonnegative 32-bit integer")
     data = load_cohorts(a.manifest, a.splits)
-    selected = data[a.split] if a.cmd in ("infer", "source-diagnostic", "label-diagnostic") else data["train"]
+    selected = data[a.split] if a.cmd in ("infer", "source-diagnostic") else data["train"]
     blocked = exclusions(a, [r for rows in data.values() for r in rows])
     if a.cmd == "preflight":
         from model_data import image_pair
@@ -723,8 +689,6 @@ def main(argv=None):
         source_diagnostic(a, selected, blocked)
     elif a.cmd == "review-drafts":
         draft_review(a, selected, blocked)
-    elif a.cmd == "label-diagnostic":
-        label_diagnostic(a, selected, blocked)
 
 
 if __name__ == "__main__":
