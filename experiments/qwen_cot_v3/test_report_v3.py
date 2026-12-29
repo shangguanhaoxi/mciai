@@ -10,7 +10,7 @@ from data_v3 import COUNTS, FIELDS, LABELS, sha, stable
 from evidence_report_v3 import blind_exports, collect, image_review, location, outcome
 from parse_v3 import parse_output
 from report_v3 import cache, failure, main, paired, stability
-from run_v3 import atomic, lock_outputs, read_json
+from run_v3 import VERSION, atomic, lock_outputs, read_json
 from test_v3 import complete, payload, row
 
 
@@ -36,7 +36,7 @@ class V3EvaluationTests(unittest.TestCase):
     def adapter(self,name,step):
         p=self.work/name
         p.mkdir()
-        d=dict(kind="fresh_qwen_cot_v3_sft",smoke=False,base={"tiny_fixture":True},data=self.input,
+        d=dict(kind="fresh_qwen_cot_v3_sft",smoke=False,version=VERSION,training_mode="formal",formal_coverage={"formal_answer_exams":10},base={"tiny_fixture":True},data=self.input,
                epoch=step,optimizer_steps_total=step)
         atomic(p/"v3_training_identity.json",d)
         atomic(p/"adapter_config.json",{"fixture":name})
@@ -47,7 +47,7 @@ class V3EvaluationTests(unittest.TestCase):
         p=self.work/name
         ids=[r["case_id"] for r in self.cohorts[split]]
         config=dict(arm=arm,adapter=adapter,data=self.input,base={"tiny_fixture":True},batch_size=4,
-                    seed=seed,decoding={"do_sample":True},version="qwen_cot_v3_v1")
+                    seed=seed,decoding={"do_sample":True},version=VERSION,diagnostic_adapter=False)
         run=dict(split=split,case_ids=ids,config=config,diagnostic=False,
                  test_freeze_sha256=sha(frozen) if frozen else None)
         atomic(p/"run.json",run)
@@ -134,6 +134,28 @@ class V3EvaluationTests(unittest.TestCase):
         atomic(legacy,data,ndjson=True)
         with self.assertRaisesRegex(ValueError,"truth mismatch"):
             main(["history",*self.args,"--current",str(val),"--legacy",str(legacy),"--out",str(out)])
+
+    def test_reject_zero_legal_and_manual_freeze(self):
+        early,a=self.adapter("early",10)
+        bad=self.run_fixture("bad",a)
+        records=[]
+        for r in self.cohorts["validation"]:
+            raw="<evidence>"
+            records.append(dict(case_id=r["case_id"],condition="formal",split="validation",
+                 finish_reason="eos",raw_generation=raw,parsed=parse_output(raw,prefilled=True,finish_reason="eos")))
+        for n in ("generations.jsonl","parsed.jsonl","generation_lock.json"):
+            (bad/n).unlink()
+        lock_outputs(bad,records)
+        for mode in ("automatic","manual"):
+            plan=self.work/f"plan-{mode}.json"
+            argv=["plan","--candidate",str(early),"--out",str(plan)]
+            if mode=="manual":
+                argv+=["--preselected","1"]
+            main(argv)
+            lock=self.work/f"select-{mode}.json"
+            with self.assertRaisesRegex(ValueError,"zero legal"):
+                main(["select",*self.args,"--plan",str(plan),"--validation-run",str(bad),"--out",str(lock)])
+            self.assertFalse(lock.exists())
 
     def test_ties_use_registered_training_steps(self):
         later,a=self.adapter("late",50)
