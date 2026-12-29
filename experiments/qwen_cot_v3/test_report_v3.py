@@ -36,7 +36,7 @@ class V3EvaluationTests(unittest.TestCase):
     def adapter(self,name,step):
         p=self.work/name
         p.mkdir()
-        d=dict(kind="fresh_qwen_cot_v3_sft",smoke=False,version=VERSION,training_mode="formal",formal_coverage={"formal_answer_exams":10},base={"tiny_fixture":True},data=self.input,
+        d=dict(kind="fresh_qwen_cot_v3_sft",smoke=False,version=VERSION,training_views_per_exam=1,training_mode="formal",formal_coverage={"formal_answer_exams":10},base={"tiny_fixture":True},data=self.input,
                epoch=step,optimizer_steps_total=step)
         atomic(p/"v3_training_identity.json",d)
         atomic(p/"adapter_config.json",{"fixture":name})
