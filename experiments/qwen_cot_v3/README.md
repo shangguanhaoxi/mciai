@@ -3,7 +3,7 @@
 Independent Fold 0 experiment. V1, V2 and V3-Pilot code and weights are untouched.
 Start from the **original, locally available Qwen3.5-9B snapshot**; V3 creates a
 new language-only BF16 LoRA and never loads the old checkpoint-02. The current
-R1 training identity is qwen_cot_v3_r1_joint_evidence_answer, separate from older R1 weights. This is a
+R1 training identity is qwen_cot_v3_r1_native_masked_bridge, separate from older R1 weights. This is a
 research implementation, not a diagnostic tool.
 
 ## Protocol and training
@@ -20,21 +20,25 @@ research implementation, not a diagnostic tool.
   rewritten. Validation (79/76) is used for selection, and test (80/77)
   requires a frozen validation-run configuration. No labels, reports,
   patient/encounter IDs, gland metadata or paths enter the inference message.
-- Exactly one joint training view per included exam: evidence and the true
-  subtype, ending at supervised native EOS. The official no-Thinking prefix
-  is masked; there is no empty-Thinking loss, fabricated reasoning, reviewed
-  rationale, distillation, or second short classification task. Optional
-  reviewed visual fields do not gate category/EOS training.
+- Exactly one joint training view per included exam. Training and formal
+  inference use the identical approved native prompt and token prefix with
+  Thinking enabled. The continuation contains evidence, a completely masked
+  empty differential block and closing Thinking boundary, the true subtype,
+  and supervised native EOS. Every token that overlaps the masked block
+  including adjacent newlines receives no direct loss. No fabricated
+  reasoning, reviewed rationale, distillation, or independent short
+  classification task is used. Optional reviewed visual fields do not gate
+  category/EOS training.
 - Unknown field contents are masked. V1 semantic-group mean cross-entropy
   uses weights visual .35, clinical .10, reasoning .15, class .40,
   renormalized only over supervised semantic groups in each exam; reasoning
   has zero supervised tokens here. Structure mean CE is added separately at
   .05. Defaults: LoRA r=32, alpha=64; 4,096 training token limit.
-- SFT teaches evidence and decision format, not the reasoning body. The
-  single inference stream uses prompted native Thinking and generated
-  instead of teacher evidence, so its distribution is not the SFT target
-  distribution. The effect on real protocol success and accuracy must be
-  checked on smoke/held-out runs.
+- SFT teaches evidence and the decision format, not the reasoning body or
+  its boundary. Teacher forcing still conditions answer loss on the masked
+  empty bridge instead of actual generated reasoning, so matching prompt and
+  prefix does not eliminate distribution shift or possible indirect effects.
+  Real generation, evidence quality, and accuracy still need validation.
 - Per-exam statuses distinguish EOS, protocol validity, independent answer
   validity, loop, truncation and quarantine. Earlier complete evidence
   survives a later failure. Stored token lengths by segment are estimates;
@@ -68,8 +72,8 @@ refer to private paths. The audit covers the screened train split only:
     python "$V" audit-supervision --manifest "$MANIFEST" --splits "$SPLITS" --model-dir "$BASE" --out "$OUT/supervision-audit"
 
 Human-reviewed visual fields may optionally be supplied via --reviewed-train.
-Reasoning text is never required or used. Old adapter diagnostics remain
-restricted to train/validation.
+Reasoning text is never required or used. Older adapters require the explicit legacy diagnostic flag and are restricted
+to train/validation; they cannot enter formal selection or test.
 
 GPU training smoke checks two exams per class; no test inference occurs.
 The smoke adapter is accepted only by the train inference smoke.
@@ -84,7 +88,7 @@ unrelated to old V1. Training restarts require a new directory; interrupted
 inference resumes at the same batch boundary only if configuration matches.
 Change of seed, prompt, decoding, batch size, model or input files requires
 a new inference run. Default evaluation total generation cap is 4,096 new
-tokens, shared by evidence, reasoning and final answer. The evidence pass\nis capped at 1,024 by default; the second pass receives each case’s remaining budget.
+tokens, shared by evidence, reasoning and final answer.
 
     python "$V" train --manifest "$MANIFEST" --splits "$SPLITS" --model-dir "$BASE" --out "$OUT/train-v3-r1" --epochs 3 --microbatch 1 --grad-accum 8
     ADAPTER="$OUT/train-v3-r1/checkpoint-01" # replace with the epoch to validate

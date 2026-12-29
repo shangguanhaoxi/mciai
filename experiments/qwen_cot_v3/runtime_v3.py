@@ -83,10 +83,14 @@ def completion_alignment(p, row, refs, kind):
             raise ValueError(f"required supervision lost at {name}")
     if eos:
         check_span("formal_answer", {3})
-        for name in ("answer_open", "answer_close"):
-            check_span(name, {0,3})  # a trusted answer may share a structural token
-        if 4 in g or "<think>" in text or "</think>" in text:
-            raise ValueError("joint target may not supervise any native Thinking tokens")
+        check_span("answer_close", {0,3})
+        bridge=touching("masked_reasoning_bridge")
+        if not bridge or any(g[i]>=0 for i in bridge) or 4 in g or "<think>" in text:
+            raise ValueError("reasoning bridge and its mixed boundary tokens must be fully masked")
+        # At least one unmasked structural answer-open token must survive even
+        # if its first token also touches the masked preceding newline.
+        if not any(g[i]==0 for i in touching("answer_open")):
+            raise ValueError("answer opening structure lost alignment")
     if kind == "evidence" and 0 not in g:
         raise ValueError("evidence structure lost tokenizer alignment")
     boundary = []
@@ -106,6 +110,7 @@ def completion_alignment(p, row, refs, kind):
                  tokens=dict(Counter(STAGES[x] for x in g if x>=0)),
                  supervised_eos=int(eos),
                  rationale_context_tokens=0,
+                 masked_reasoning_bridge_tokens=len(touching("masked_reasoning_bridge")),
                  boundaries=boundary, continuation_tokens=len(ids))
     return ids, g, audit
 
@@ -117,7 +122,7 @@ def align_target(processor, row, prompt, max_length, kind, *, reviewed=None, loa
         raise ValueError("Only the formal CoT training view is supported")
     ids, g, audit = completion_alignment(processor.tokenizer, row, refs, kind)
     prefix, _ = native_prefix(processor, messages(input_row(row), prompt, loader(input_row(row)),
-                                                 "formal"), thinking=False)
+                                                 "formal"), thinking=True)
     lead = prefix["input_ids"].clone()
     n = lead.numel() + len(ids)
     if n > max_length:
@@ -209,8 +214,8 @@ def supervised_loss(model, batch, *, with_views=False):
     return loss, stats
 
 
-def prepare_prompt(processor, row, prompt, max_prompt, *, arm="formal", loader=image_pair, phase="native"):
-    item, prefilled = native_prefix(processor, messages(row, prompt, loader(row), arm), thinking=phase!="joint")
+def prepare_prompt(processor, row, prompt, max_prompt, *, arm="formal", loader=image_pair):
+    item, prefilled = native_prefix(processor, messages(row, prompt, loader(row), arm), thinking=True)
     if item["input_ids"].numel() > max_prompt:
         raise ValueError("native image+text prompt exceeds max_prompt; no truncation")
     return item, prefilled

@@ -15,7 +15,8 @@ sys.path.insert(0, str(HERE.parent / "qwen_cot_v1"))
 from contract import COUNTS, FIELDS, LABELS, normalize_label, references, sha, _LEAK
 from generation import normalized_json
 
-PROMPT = HERE / "MCIAI_V3_prompt_zh.txt"
+PROMPT = HERE / "MCIAI_V3_native_infer_zh.txt"
+LEGACY_NO_THINK_PROMPT = HERE / "MCIAI_V3_prompt_zh.txt"
 PLACEHOLDER = "{{OUTPATIENT_TEXT}}"
 INPUT_KEYS = {"case_id", "outpatient_text", "image_path", "volume_path"}
 INPUT_TAGS = re.compile(r"<\|[^>\r\n]{1,64}\|>|</?(?:think|evidence|visual|clinical|differential_reasoning|answer|outpatient_text)\b[^>]*>", re.I)
@@ -225,7 +226,11 @@ def target_layout(row, refs, kind, *, legacy=False):
     obj("cdfi")
     emit("}\n</visual>\n<clinical>\n")
     obj("clinical")
-    emit("\n</clinical>\n</evidence>\n")
+    emit("\n</clinical>\n</evidence>")
+    # The entire empty native reasoning bridge is context only. If a BPE token
+    # crosses either edge, its offset still touches -100 material and is ignored.
+    emit("\n<differential_reasoning>\n</differential_reasoning>\n</think>\n",
+         -1, "masked_reasoning_bridge")
     emit("<answer>", 0, "answer_open")
     if row["subtype"] not in LABELS:
         raise ValueError("expected one real training category")

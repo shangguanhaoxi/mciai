@@ -73,11 +73,11 @@ class ContractTests(unittest.TestCase):
         self.assertEqual(roles_for_offsets(chars,offsets),[1,-1,-1,0,3])
         self.assertEqual(roles_for_offsets(chars,offsets,legacy=True),[-1,-1,-1,0,3])
 
-    def test_before_single_call_training_adapter_remains_compatible(self):
+    def test_revised_adapter_and_legacy_diagnostic_guard(self):
         from types import SimpleNamespace
         from unittest.mock import patch
         from run_v3 import adapter_signature, initialize_run, KIND
-        from data_v3 import PROMPT, sha
+        from data_v3 import PROMPT, LEGACY_NO_THINK_PROMPT, sha
         with TemporaryDirectory() as d:
             root=Path(d)
             meta=dict(version=VERSION,kind=KIND,base={"fixture":True},data={"fold":0},
@@ -89,6 +89,14 @@ class ContractTests(unittest.TestCase):
             args=SimpleNamespace(adapter=root,model_dir=root,prompt=PROMPT,split="train")
             with patch("run_v3.base_signature",return_value=meta["base"]),patch("run_v3.data_identity",return_value=meta["data"]):
                 self.assertIn("v3_training_identity.json",adapter_signature(args,allow_smoke=True))
+                atomic(root/"v3_training_identity.json",dict(meta,version="qwen_cot_v3_r1_joint_evidence_answer",
+                                                          prompt_sha256=sha(LEGACY_NO_THINK_PROMPT)))
+                with self.assertRaises(ValueError):
+                    adapter_signature(args,allow_smoke=True)
+                self.assertIn("v3_training_identity.json",adapter_signature(args,allow_smoke=True,allow_legacy=True))
+                args.split="test"
+                with self.assertRaises(ValueError):
+                    adapter_signature(args,allow_smoke=True,allow_legacy=True)
             out=root/"run";out.mkdir()
             atomic(out/"run.json",{"config":{"formal_protocol":"generate_evidence_then_native_thinking_with_frozen_evidence"}})
             with self.assertRaisesRegex(ValueError,"new output directory"):
@@ -114,9 +122,11 @@ class ContractTests(unittest.TestCase):
         text, groups, eos = target(r, vals, "evidence")
         self.assertTrue(eos)
         self.assertTrue(text.endswith("<answer>"+r["subtype"]+"</answer>"))
-        self.assertNotIn("</differential_reasoning>", text)
-        self.assertNotIn("</think>", text)
-        self.assertNotIn("<differential_reasoning>",text)
+        bridge="\n<differential_reasoning>\n</differential_reasoning>\n</think>\n"
+        start=text.index(bridge)
+        self.assertEqual(groups[start:start+len(bridge)],[-1]*len(bridge))
+        self.assertNotIn("<think>",text)
+        self.assertEqual(text.count("</think>"),1)
         self.assertIn(3, groups)
         self.assertNotIn(4, groups)
         at = text.index('"site":"未提供"') + len('"site":')
@@ -338,8 +348,8 @@ class TinyQwenTests(unittest.TestCase):
             state = {k: v.clone() for k, v in base.state_dict().items()}
             model, _, _ = lora_model(base, rank=2, alpha=4, dropout=0)
             text = prompt_text()
-            prefix, prefilled = prepare_prompt(p, input_row(r), text, 4096,phase="joint")
-            self.assertFalse(prefilled)
+            prefix, prefilled = prepare_prompt(p, input_row(r), text, 4096)
+            self.assertTrue(prefilled)
             for kind, required in (("evidence", {0, 1, 2, 3}),):
                 item, provenance = align_target(p, r, text, 4096, kind)
                 self.assertEqual(set(item["groups"].tolist()) - {-1}, required)
@@ -352,7 +362,7 @@ class TinyQwenTests(unittest.TestCase):
                     lead=prefix["input_ids"].numel()
                     self.assertTrue(torch.all(item["labels"][:lead]==-100))
                     self.assertNotIn("<think>",p.tokenizer.decode(item["input_ids"][lead:].tolist()))
-            from data_v3 import LABELS, STAGES, WEIGHTS
+            from data_v3 import LABELS, STAGES, WEIGHTS, target_layout
             from runtime_v3 import completion_alignment, TrainingViews
             ref,_=training_refs(r)
             vis={g:{k:ref[g].get(k,"无法评估") if k!="other" else "" for k in FIELDS[g]} for g in ("bmode","cdfi")}
@@ -364,6 +374,13 @@ class TinyQwenTests(unittest.TestCase):
                 self.assertEqual(au["supervised_eos"],1)
                 self.assertGreater(au["tokens"]["formal_answer"],0)
                 self.assertNotIn("reason",au["tokens"])
+                text_target,_,_,spans=target_layout(case,training_refs(case,vis)[0],"evidence")
+                offsets=p.tokenizer(text_target,add_special_tokens=False,return_offsets_mapping=True)["offset_mapping"]
+                a,b=spans["masked_reasoning_bridge"]
+                ix=[j for j,(l,r_) in enumerate(offsets) if l<b and r_>a]
+                self.assertEqual(len(ix),au["masked_reasoning_bridge_tokens"])
+                self.assertTrue(all(roles[j]==-1 for j in ix))
+                self.assertTrue(any(roles[j]==3 for j in range(len(ids))))
             full=align_target(p,r,text,4096,"evidence",reviewed=review)[0]
             self.assertIn(3,full["groups"].tolist())
             self.assertNotIn(4,full["groups"].tolist())
@@ -434,7 +451,7 @@ class TinyQwenTests(unittest.TestCase):
             fresh = Qwen3_5ForConditionalGeneration(cfg)
             fresh.load_state_dict(state)
             reloaded = PeftModel.from_pretrained(fresh, root/"adapter").eval()
-            unforced = generate_batch(reloaded, p, [(prefix, False)], arm="formal", cap=4, penalty=1.5,
+            unforced = generate_batch(reloaded, p, [(prefix, True)], arm="formal", cap=4, penalty=1.5,
                                       loop_cfg={}, greedy=True)
             self.assertTrue(unforced[0]["generated_token_ids"])
             from utility_v3 import scorer_message, score_messages, sequences

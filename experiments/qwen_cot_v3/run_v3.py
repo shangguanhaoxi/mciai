@@ -15,7 +15,7 @@ from collections import Counter
 from functools import partial
 from pathlib import Path
 
-from data_v3 import (COUNTS, HERE, LABELS, PROMPT, STAGES, WEIGHTS, balanced_smoke,
+from data_v3 import (COUNTS, HERE, LABELS, PROMPT, LEGACY_NO_THINK_PROMPT, STAGES, WEIGHTS, balanced_smoke,
                      clinical_reference, evidence_coverage, input_risks, input_row,
                      load_cohorts, prompt_text, read_review, sha)
 from evaluate_v3 import diagnostic_edits, diagnostic_summary, score
@@ -23,10 +23,11 @@ from generation import DEFAULT_PRESENCE, SAMPLE, loop_config
 from parse_v3 import parse_output
 from run_cot_v1 import atomic, base_identity, dependencies, processor_metadata
 
-VERSION = "qwen_cot_v3_r1_joint_evidence_answer"
-LEGACY_VERSIONS = {"qwen_cot_v3_v1", "qwen_cot_v3_r1", "qwen_cot_v3_r1_single_view"}
+VERSION = "qwen_cot_v3_r1_native_masked_bridge"
+LEGACY_VERSIONS = {"qwen_cot_v3_v1", "qwen_cot_v3_r1", "qwen_cot_v3_r1_single_view",
+                   "qwen_cot_v3_r1_joint_evidence_answer"}
 KIND = "fresh_qwen_cot_v3_sft"
-INFERENCE_PROMPT=HERE/"MCIAI_V3_native_infer_zh.txt"
+INFERENCE_PROMPT=PROMPT  # a single canonical prompt for new train and formal inference
 FORMAL_PROTOCOL="single_native_thinking_evidence_reason_answer_v1"
 
 
@@ -141,7 +142,8 @@ def supervision_audit(tokenizer, rows, review):
                 raise ValueError(f"supervision audit failed at train ordinal {ordinal}, {kind}: {exc}") from None
             view = by_view.setdefault(a["view"], Counter())
             view.update(a["tokens"])
-            view.update(exams=1, eos=a["supervised_eos"], rationale_context_tokens=a["rationale_context_tokens"])
+            view.update(exams=1, eos=a["supervised_eos"], rationale_context_tokens=a["rationale_context_tokens"],
+                        masked_reasoning_bridge_tokens=a["masked_reasoning_bridge_tokens"])
             roles.update(a["tokens"])
             for b in a["boundaries"]:
                 c = by_boundary.setdefault(b["boundary"],Counter())
@@ -196,7 +198,7 @@ def train(a, rows, blocked):
         set_seed(a.seed)
         info = dict(kind=KIND, version=VERSION, data=data_identity(a), base=base_signature(a.model_dir),
                     code=code_identity(), deps=dependencies(), prompt_sha256=sha(a.prompt), smoke=a.smoke,
-                    training_mode="formal", target_protocol="evidence_then_class_no_reasoning_teacher",
+                    training_mode="formal", target_protocol="native_evidence_masked_empty_reasoning_bridge_then_true_answer",
                     training_views_per_exam=1,
                     supervise_reasoning=False, formal_coverage=coverage,
                     intended_train_exams=len(selected), actual_train_exams=len(usable),
@@ -290,8 +292,15 @@ def adapter_signature(a, *, allow_smoke=False, allow_legacy=False):
     if not cfg.is_file():
         raise ValueError("expected a fresh V3 SFT adapter; previous experiment adapters are unsupported")
     doc = read_json(cfg)
-    if (doc.get("version") not in ({VERSION,*LEGACY_VERSIONS} if allow_legacy else {VERSION}) or doc.get("kind") != KIND or doc.get("base") != base_signature(a.model_dir)
-        or doc.get("data") != data_identity(a) or doc.get("prompt_sha256") != sha(a.prompt)
+    v=doc.get("version")
+    # An old adapter may only be inspected on train/validation via the
+    # explicit legacy flag; existing test/selection gates check VERSION.
+    legacy=bool(v in LEGACY_VERSIONS and allow_legacy and getattr(a,"split",None) in ("train","validation"))
+    acceptable_prompt_shas={sha(a.prompt)}
+    if legacy:
+        acceptable_prompt_shas.update({sha(PROMPT),sha(LEGACY_NO_THINK_PROMPT)})
+    if ((v!=VERSION and not legacy) or doc.get("kind") != KIND or doc.get("base") != base_signature(a.model_dir)
+        or doc.get("data") != data_identity(a) or doc.get("prompt_sha256") not in acceptable_prompt_shas
         or (doc.get("smoke") and not allow_smoke)):
         raise ValueError("fresh V3 adapter provenance, prompt or cohort does not match")
     if doc.get("training_mode") == "boundary_only" and getattr(a,"split",None) == "test":
@@ -314,7 +323,7 @@ def config(a, *, allow_smoke=False, arm="formal", diagnostic=False):
                 presence_penalty=a.presence_penalty, loop=loop_config({}),
                 input_pairing="native image pair, no gland_code or offline references",
                 formal_protocol=FORMAL_PROTOCOL,
-                inference_prompt_sha256=sha(INFERENCE_PROMPT))
+                inference_prompt_sha256=sha(a.prompt))
 
 
 def initialize_run(out, run):
@@ -458,7 +467,7 @@ def infer(a, cohort, blocked):
     with locked_directory(out):
         initialize_run(out, run)
         entries = [(input_row(r), a.arm) for r in cohort]
-        records = generation_loop(out, entries, run, a.model_dir, a.adapter, prompt_text(INFERENCE_PROMPT), blocked=blocked)
+        records = generation_loop(out, entries, run, a.model_dir, a.adapter, prompt_text(a.prompt), blocked=blocked)
         # Pathology labels and clinical/report reference values are joined only
         # after the entire generation and parsed records have been locked.
         g, p = lock_outputs(out, records)
@@ -532,7 +541,7 @@ def draft_review(a, rows, blocked):
     with locked_directory(out):
         initialize_run(out,run)
         records=generation_loop(out,[(input_row(r),"formal") for r in selected],run,a.model_dir,None,
-                                prompt_text(INFERENCE_PROMPT),blocked={})
+                                prompt_text(a.prompt),blocked={})
         lock_outputs(out,records)
         # Keep even failures for audit; never label a model draft as human reviewed.
         draft=[dict(case_id=r["case_id"],reviewed=False,visual={k:v for k,v in r["parsed"]["evidence"].items() if k!="clinical"},
@@ -568,7 +577,7 @@ def source_diagnostic(a, rows, blocked):
     out = safe_output(a.out)
     with locked_directory(out):
         initialize_run(out, run)
-        recs = generation_loop(out, entries, run, a.model_dir, a.adapter, prompt_text(INFERENCE_PROMPT),
+        recs = generation_loop(out, entries, run, a.model_dir, a.adapter, prompt_text(a.prompt),
                                blocked={}, diagnostic=True)
         lock_outputs(out, recs)
         result, details = diagnostic_summary(recs, originals)
@@ -647,6 +656,8 @@ def main(argv=None):
     f.add_argument("--validation-run", type=Path, required=True)
     f.add_argument("--out", type=Path, required=True)
     a = cli.parse_args(argv)
+    if hasattr(a,"prompt") and sha(a.prompt)!=sha(PROMPT):
+        cli.error("provide the approved native prompt unchanged; training and inference share it")
     if a.cmd == "freeze":
         return freeze(a)
     if hasattr(a, "seed") and not (0 <= a.seed < 2**32):
