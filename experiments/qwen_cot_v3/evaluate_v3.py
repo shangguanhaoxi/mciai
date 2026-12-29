@@ -167,7 +167,7 @@ def score(cohort, generation, parsed, *, arm="formal"):
         statuses["evidence_complete_no_answer"] += bool(p["evidence_structural_ok"] and not p["answer_ok"])
         statuses["evidence_then_eos_no_reason"] += bool(p["evidence_structural_ok"] and not p["reason_ok"]
                                                        and g["finish_reason"] == "eos")
-        lengths["total"].append(g.get("generated_tokens", 0))
+        lengths["total"].append(g.get("total_generated_tokens",g.get("generated_tokens", 0)))
         if "batch_seconds" in g and "batch_index" in g:
             time_batches[g["batch_index"]] = g["batch_seconds"]
         cutoffs[str(g["finish_reason"])][p["stop_stage"]] += 1

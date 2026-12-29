@@ -1,4 +1,4 @@
-"""Fold 0 contract, input firewall, and evidence-only SFT targets."""
+"""Fold 0 contract, input firewall, and one evidence+answer SFT target."""
 from __future__ import annotations
 
 import csv
@@ -40,7 +40,7 @@ PHYSICAL = {"palpation_margin", "mobility", "texture", "tenderness"}
 WEAK_FIELDS = {"bmode": {"shape", "lobulation", "us_margin", "echo", "homogeneity", "posterior"},
                "cdfi": {"flow_presence", "abundance", "distribution", "pattern"}}
 STAGES = ("structure", "visual", "clinical", "formal_answer", "reason")
-WEIGHTS = (0.20, 1.0, 0.5, 1.0, 0.5)
+WEIGHTS = (0.05, 0.35, 0.10, 0.40, 0.15)  # V1 order remapped to R1 group IDs
 
 
 def stable(obj):
@@ -189,7 +189,7 @@ def training_refs(row, reviewed_visual=None):
     return out, provenance
 
 
-def target_layout(row, refs, kind, rationale=None, *, supervise_reasoning=False, legacy=False):
+def target_layout(row, refs, kind, *, legacy=False):
     """Exact continuation, character roles, and audit spans; no invented rationale.
 
     Legacy layout is used only for offline token-boundary comparison.
@@ -225,26 +225,17 @@ def target_layout(row, refs, kind, rationale=None, *, supervise_reasoning=False,
     obj("cdfi")
     emit("}\n</visual>\n<clinical>\n")
     obj("clinical")
-    emit("\n</clinical>\n</evidence>\n<differential_reasoning>")
-    if rationale is not None:
-        if not isinstance(rationale, str) or not rationale.strip():
-            raise ValueError("formal reasoning context cannot be empty")
-        emit("\n")
-        emit(rationale, 4 if supervise_reasoning or legacy else -1, "rationale")
-        emit("\n")
-        emit("</differential_reasoning>", 0, "reason_close")
-        emit("\n")
-        emit("</think>", 0, "think_close")
-        emit("\n")
-        emit("<answer>", 0, "answer_open")
-        emit(row["subtype"], 3, "formal_answer")
-        emit("</answer>", 0, "answer_close")
-    return "".join(pieces), groups, rationale is not None, spans
+    emit("\n</clinical>\n</evidence>\n")
+    emit("<answer>", 0, "answer_open")
+    if row["subtype"] not in LABELS:
+        raise ValueError("expected one real training category")
+    emit(row["subtype"], 3, "formal_answer")
+    emit("</answer>", 0, "answer_close")
+    return "".join(pieces), groups, True, spans
 
 
-def target(row, refs, kind, rationale=None, *, supervise_reasoning=False):
-    text, roles, eos, _ = target_layout(row, refs, kind, rationale,
-                                        supervise_reasoning=supervise_reasoning)
+def target(row, refs, kind):
+    text, roles, eos, _ = target_layout(row, refs, kind)
     return text, roles, eos
 
 
@@ -267,15 +258,10 @@ def read_review(path, ids):
                     _LEAK.search(x) or OUTSIDE_SITE.search(x) for k, x in fs.items()
                 ) for g, fs in v.items())):
             raise ValueError(f"invalid reviewed visual target at row {line}")
-        reasoning = rec.get("differential_reasoning")
-        if reasoning is not None and (not isinstance(reasoning, str) or not reasoning.strip() or
-                                      INPUT_TAGS.search(reasoning) or PERSONAL.search(reasoning)):
-            raise ValueError(f"invalid reviewed reasoning at row {line}")
-        if reasoning is not None and (v is None or set(v) != set(WEAK_FIELDS) or any(set(v[g]) != set(FIELDS[g]) for g in WEAK_FIELDS)):
-            raise ValueError(f"full reviewed reasoning requires all image fields in review row {line}")
-        if v is None and reasoning is None:
-            raise ValueError(f"review row {line} has no usable supervision")
-        result[rec["case_id"]] = {"visual": v, "differential_reasoning": reasoning}
+        # Old reviewed files may also contain an unused rationale. Only visual
+        # fields enter this training protocol; no reasoning is ever a target.
+        if v is not None:
+            result[rec["case_id"]] = {"visual": v}
     return result
 
 

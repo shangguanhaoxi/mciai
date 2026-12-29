@@ -3,43 +3,39 @@
 Independent Fold 0 experiment. V1, V2 and V3-Pilot code and weights are untouched.
 Start from the **original, locally available Qwen3.5-9B snapshot**; V3 creates a
 new language-only BF16 LoRA and never loads the old checkpoint-02. The current
-R1 training identity is qwen_cot_v3_r1_single_view, separate from older R1 weights. This is a
+R1 training identity is qwen_cot_v3_r1_joint_evidence_answer, separate from older R1 weights. This is a
 research implementation, not a diagnostic tool.
 
 ## Protocol and training
 
-- One inference call per batch, one generated sequence per examination: two
-  native images + initial outpatient note → native Thinking containing
-  <evidence> (12 visual + 9 clinical fields) → <differential_reasoning> →
-  close Thinking → <answer> with one of ACC/BCA/MEC/PA/WT. The same prefix
-  is available throughout: the prompt enforces **soft** source separation,
-  not an architectural information barrier.
+- Formal inference runs two auditable passes. With native Thinking off, the
+  first extracts 12 visual and 9 clinical fields and freezes the valid
+  <evidence> block. The second sees the same dual images, original initial note
+  and this frozen block, uses native Thinking to generate the Chinese
+  <differential_reasoning> block, then emits exactly one valid <answer>.
+  Evidence comes from model generation, not report, label or teacher.
+  The first-stage prompt requires separate sources; this is **soft**
+  separation, not an architectural information barrier.
 - Only Fold 0's 233 train examinations / 230 patients are eligible for SFT.
   Any screened input is quarantined by recorded reason rather than silently
   rewritten. Validation (79/76) is used for selection, and test (80/77)
   requires a frozen validation-run configuration. No labels, reports,
   patient/encounter IDs, gland metadata or paths enter the inference message.
-- Exactly one training view per exam (formal Thinking); no separate short
-  classification objective or duplicate view. Only a nonempty,
-  independently reviewed train rationale enables the full formal target with
-  the true subtype, differential/Thinking/answer closing tags and native EOS.
-  The rationale remains in teacher-forced input but is masked by default;
-  --supervise-reasoning explicitly trains its body. Missing rationale uses a
-  prefix-only target, with no fabricated reasoning or answer/EOS.
-- Train with --reviewed-train pointing to JSONL: case_id, reviewed:true,
-  visual (all twelve independently reviewed fields), differential_reasoning.
-  Pathology stays out of model prompts; review candidate evidence and reasoning
-  before joining truth, never substitute truth into inconsistent reasoning.
-  A formal run with zero reviewed formal targets fails before model loading.
-  --boundary-only permits the separately labelled diagnostic SFT without
-  formal supervision; its adapter cannot be selected/frozen/tested.
-- Subtype loss is computed only on the true code after the formal reasoning
-  context. Unknown field content remains masked; quotes and punctuation are structure.
-  Tokens mixing structure with one trusted semantic group are supervised,
-  while tokens touching unknown content remain masked. The old and new
-  boundaries are audited with the identical original tokenizer and text.
-  No change to vision/base weights or existing group weights. The supervised
-  logits optimization is checked against ordinary next-token CE in CPU tests.
+- Exactly one joint training view per included exam: evidence and the true
+  subtype, ending at supervised native EOS. The official no-Thinking prefix
+  is masked; there is no empty-Thinking loss, fabricated reasoning, reviewed
+  rationale, distillation, or second short classification task. Optional
+  reviewed visual fields do not gate category/EOS training.
+- Unknown field contents are masked. V1 semantic-group mean cross-entropy
+  uses weights visual .35, clinical .10, reasoning .15, class .40,
+  renormalized only over supervised semantic groups in each exam; reasoning
+  has zero supervised tokens here. Structure mean CE is added separately at
+  .05. Defaults: LoRA r=32, alpha=64; 4,096 training token limit.
+- SFT teaches evidence and decision format, not the reasoning body. The
+  second inference pass uses prompted native Thinking and model-generated
+  instead of teacher evidence, so its distribution is not the SFT target
+  distribution. The effect on real protocol success and accuracy must be
+  checked on smoke/held-out runs.
 - Per-exam statuses distinguish EOS, protocol validity, independent answer
   validity, loop, truncation and quarantine. Earlier complete evidence
   survives a later failure. Stored token lengths by segment are estimates;
@@ -72,22 +68,14 @@ refer to private paths. The audit covers the screened train split only:
 
     python "$V" audit-supervision --manifest "$MANIFEST" --splits "$SPLITS" --model-dir "$BASE" --out "$OUT/supervision-audit"
 
-If independently reviewed reasoning does not exist, optional base-model
-draft generation is train-only and explicitly unreviewed:
-
-    python "$V" review-drafts --manifest "$MANIFEST" --splits "$SPLITS" --model-dir "$BASE" --per-class 2 --batch-size 4 --out "$OUT/drafts"
-
-Review the actual images and initial note and record approved evidence and
-reasoning separately in REVIEWED JSONL. Drafts are not accepted as review.
-Without this review, only audit or the separate
---boundary-only diagnostic training are permitted. Old adapter diagnostics
-use --legacy-diagnostic and are restricted to train/validation. Compare
---greedy --batch-size 1 vs 32 and --presence-penalty 0 vs 1.5 in separate runs.
+Human-reviewed visual fields may optionally be supplied via --reviewed-train.
+Reasoning text is never required or used. Old adapter diagnostics remain
+restricted to train/validation.
 
 GPU training smoke checks two exams per class; no test inference occurs.
 The smoke adapter is accepted only by the train inference smoke.
 
-    python "$V" train --manifest "$MANIFEST" --splits "$SPLITS" --model-dir "$BASE" --reviewed-train "$REVIEWED" --out "$OUT/train-smoke" --smoke --epochs 1 --microbatch 1
+    python "$V" train --manifest "$MANIFEST" --splits "$SPLITS" --model-dir "$BASE" --out "$OUT/train-smoke" --smoke --epochs 1 --microbatch 1
     python "$V" infer --manifest "$MANIFEST" --splits "$SPLITS" --model-dir "$BASE" --adapter "$OUT/train-smoke/checkpoint-01" --split train --out "$OUT/infer-smoke" --batch-size 1 --require-smoke-pass
 
 Start a separate full SFT from the original model (choose microbatch and
@@ -97,9 +85,9 @@ unrelated to old V1. Training restarts require a new directory; interrupted
 inference resumes at the same batch boundary only if configuration matches.
 Change of seed, prompt, decoding, batch size, model or input files requires
 a new inference run. Default evaluation total generation cap is 4,096 new
-tokens, shared by evidence, reasoning and final answer.
+tokens, shared by evidence, reasoning and final answer. The evidence pass\nis capped at 1,024 by default; the second pass receives each case’s remaining budget.
 
-    python "$V" train --manifest "$MANIFEST" --splits "$SPLITS" --model-dir "$BASE" --reviewed-train "$REVIEWED" --out "$OUT/train-v3-r1" --epochs 3 --microbatch 1 --grad-accum 8
+    python "$V" train --manifest "$MANIFEST" --splits "$SPLITS" --model-dir "$BASE" --out "$OUT/train-v3-r1" --epochs 3 --microbatch 1 --grad-accum 8
     ADAPTER="$OUT/train-v3-r1/checkpoint-01" # replace with the epoch to validate
     python "$V" infer --manifest "$MANIFEST" --splits "$SPLITS" --model-dir "$BASE" --adapter "$ADAPTER" --split validation --out "$OUT/validation-v3" --batch-size 1
     python "$V" freeze --validation-run "$OUT/validation-v3" --out "$OUT/v3-test-lock.json"
@@ -124,7 +112,7 @@ Optional diagnostics, separate from formal end-to-end scores:
   matched non-lesion masks, and independent human blind review, are not
   automated here. Missing S2 and invalid outputs are not treated as no change.
 - infer --arm direct keeps the same input, model, decoding, class definitions
-  and answer contract but drops forced evidence fields; use a separate run
+  and answer contract but does not generate/freeze an explicit evidence pass; use a separate run
   directory and the same generated-token cap. audit_v3.py paired compares
   two locked, matched runs. This is a no-required-evidence prompt control,
   not a guarantee that the model did not independently organize evidence.
@@ -140,8 +128,7 @@ Optional diagnostics, separate from formal end-to-end scores:
 Run each diagnostic's --help for inputs. Generation files
 generations.jsonl, parsed.jsonl and generation_lock.json are written before
 truth is joined. metrics.json and audit.jsonl are offline results; stage,
-token-level details and complete-vs-failed cases are preserved. progress.json
-is updated each batch; one valid inference batch invokes model.generate once.
+token-level details and complete-vs-failed cases are preserved. Formal records\nkeep evidence-pass and reasoning-pass raw streams independently. The parser\ncombines only the frozen evidence block and the second pass for scoring.\nprogress.json is updated at each durable batch boundary.
 
 ## Tests
 

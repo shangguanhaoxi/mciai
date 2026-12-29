@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Fresh Qwen3.5-9B LoRA SFT and formal single-call V3 inference."""
+"""Fresh joint evidence+answer SFT and two-pass V3 native-Thinking evaluation."""
 from __future__ import annotations
 
 import argparse
@@ -23,8 +23,8 @@ from generation import DEFAULT_PRESENCE, SAMPLE, loop_config
 from parse_v3 import parse_output
 from run_cot_v1 import atomic, base_identity, dependencies, processor_metadata
 
-VERSION = "qwen_cot_v3_r1_single_view"
-LEGACY_VERSIONS = {"qwen_cot_v3_v1", "qwen_cot_v3_r1"}
+VERSION = "qwen_cot_v3_r1_joint_evidence_answer"
+LEGACY_VERSIONS = {"qwen_cot_v3_v1", "qwen_cot_v3_r1", "qwen_cot_v3_r1_single_view"}
 KIND = "fresh_qwen_cot_v3_sft"
 
 
@@ -118,13 +118,13 @@ def supervision_coverage(rows, review):
     for r in rows:
         c = counts[r["subtype"]]
         c["exams"] += 1
-        c["formal" if review.get(r["case_id"], {}).get("differential_reasoning") else "prefix"] += 1
+        c["formal"] += 1
     return {"by_subtype": counts, "formal_answer_exams":sum(c["formal"] for c in counts.values()),
             "prefix_exams":sum(c["prefix"] for c in counts.values()),
             "training_views":len(rows)}
 
 
-def supervision_audit(tokenizer, rows, review, *, supervise_reasoning=False):
+def supervision_audit(tokenizer, rows, review):
     from runtime_v3 import completion_alignment
     from data_v3 import training_refs
     result = supervision_coverage(rows, review)
@@ -133,10 +133,8 @@ def supervision_audit(tokenizer, rows, review, *, supervise_reasoning=False):
         reviewed = review.get(r["case_id"], {})
         refs, _ = training_refs(r, reviewed.get("visual"))
         for kind in ("evidence",):
-            reason = reviewed.get("differential_reasoning")
             try:
-                _,_,a = completion_alignment(tokenizer,r,refs,kind,reason,
-                                             supervise_reasoning=supervise_reasoning)
+                _,_,a = completion_alignment(tokenizer,r,refs,kind)
             except ValueError as exc:
                 raise ValueError(f"supervision audit failed at train ordinal {ordinal}, {kind}: {exc}") from None
             view = by_view.setdefault(a["view"], Counter())
@@ -149,13 +147,13 @@ def supervision_audit(tokenizer, rows, review, *, supervise_reasoning=False):
                          new_supervised=b["new_supervised"],old_fully_supervised=int(b["old_supervised"]==b["tokens"]),
                          new_fully_supervised=int(b["new_supervised"]==b["tokens"]))
     result.update(tokens=dict(roles), views={k:dict(v) for k,v in by_view.items()},
-                  supervise_reasoning=supervise_reasoning)
+                  supervise_reasoning=False)
     return result, [dict(boundary=k,**v,old_masked=v["tokens"]-v["old_supervised"],
                          new_masked=v["tokens"]-v["new_supervised"]) for k,v in sorted(by_boundary.items())]
 
 
-def save_supervision(out, p, rows, review, *, supervise_reasoning=False):
-    audit, boundary = supervision_audit(p.tokenizer,rows,review,supervise_reasoning=supervise_reasoning)
+def save_supervision(out, p, rows, review):
+    audit, boundary = supervision_audit(p.tokenizer,rows,review)
     atomic(out / "supervision_audit.json",audit)
     with (out/"boundary_audit.csv").open("x",encoding="utf-8",newline="") as f:
         w=csv.DictWriter(f,fieldnames=list(boundary[0]))
@@ -164,11 +162,10 @@ def save_supervision(out, p, rows, review, *, supervise_reasoning=False):
     return audit
 
 
-def gate_training(rows, review, boundary_only):
+def gate_training(rows, review):
     coverage = supervision_coverage(rows,review)
-    if not boundary_only and coverage["formal_answer_exams"] == 0:
-        raise ValueError("No reviewed formal reasoning: formal_answer_exams=0. Supply --reviewed-train; "
-                         "--boundary-only is an explicitly diagnostic experiment, not a repaired formal SFT.")
+    if not rows or coverage["formal_answer_exams"]!=len(rows):
+        raise ValueError("every trained case requires a real label and EOS")
     return coverage
 
 
@@ -179,15 +176,11 @@ def train(a, rows, blocked):
     from runtime_v3 import TrainingViews, collate, lora_model, supervised_loss, token_audit
     all_ids = {r["case_id"] for r in rows}
     review = read_review(a.reviewed_train, all_ids)
-    if a.boundary_only:
-        if a.supervise_reasoning:
-            raise ValueError("boundary-only cannot supervise reasoning")
-        review = {k:{"visual":v.get("visual"),"differential_reasoning":None} for k,v in review.items()}
-    selected = balanced_smoke(rows, preferred={k for k,v in review.items() if v.get("differential_reasoning")}) if a.smoke else rows
+    selected = balanced_smoke(rows, preferred=set(review)) if a.smoke else rows
     usable = [r for r in selected if r["case_id"] not in blocked]
     if not usable or set(r["subtype"] for r in usable) != set(LABELS):
         raise ValueError("input quarantine left fewer than five covered subtypes")
-    coverage = gate_training(usable,review,a.boundary_only)
+    coverage = gate_training(usable,review)
     out = safe_output(a.out)
     with locked_directory(out):
         if any(p.name != ".lock" for p in out.iterdir()):
@@ -201,25 +194,25 @@ def train(a, rows, blocked):
         set_seed(a.seed)
         info = dict(kind=KIND, version=VERSION, data=data_identity(a), base=base_signature(a.model_dir),
                     code=code_identity(), deps=dependencies(), prompt_sha256=sha(a.prompt), smoke=a.smoke,
-                    training_mode="boundary_only" if a.boundary_only else "formal",
+                    training_mode="formal", target_protocol="evidence_then_class_no_reasoning_teacher",
                     training_views_per_exam=1,
-                    supervise_reasoning=a.supervise_reasoning, formal_coverage=coverage,
+                    supervise_reasoning=False, formal_coverage=coverage,
                     intended_train_exams=len(selected), actual_train_exams=len(usable),
                     actual_train_patients=len({r["patient_id"] for r in usable}),
                     subtype_counts=dict(Counter(r["subtype"] for r in usable)),
                     reviewed_sha256=sha(a.reviewed_train) if a.reviewed_train else None,
-                    reviewed_reasoning_exams=sum(bool(review.get(r["case_id"], {}).get("differential_reasoning")) for r in usable),
+                    reviewed_reasoning_exams=0,
                     supervision_coverage=evidence_coverage(usable, review), loss_weights=dict(zip(STAGES, WEIGHTS)),
                     hyperparameters={k: getattr(a, k) for k in ("seed", "microbatch", "grad_accum", "max_length",
                                                                 "epochs", "lr", "dropout", "rank", "alpha")})
         # Audit with the exact tokenizer before loading 9B weights.
         from transformers import AutoProcessor
         processor = AutoProcessor.from_pretrained(str(a.model_dir),local_files_only=True)
-        audit = save_supervision(out,processor,usable,review,supervise_reasoning=a.supervise_reasoning)
+        audit = save_supervision(out,processor,usable,review)
         print(json.dumps({"supervision_audit":audit},ensure_ascii=False),flush=True)
         p, base = load_gpu(a.model_dir)
         model, names, targets = lora_model(base, rank=a.rank, alpha=a.alpha, dropout=a.dropout)
-        ds = TrainingViews(usable, p, prompt_text(a.prompt), a.max_length, review, supervise_reasoning=a.supervise_reasoning)
+        ds = TrainingViews(usable, p, prompt_text(a.prompt), a.max_length, review)
         info.update(processor=processor_metadata(p), trainable_names=names, lora_targets=targets,
                     supervised_token_audit=token_audit(ds), completion_supervision=audit, optimizer="AdamW",
                     hardware=torch.cuda.get_device_name() if model.get_input_embeddings().weight.is_cuda else "cpu")
@@ -317,7 +310,9 @@ def config(a, *, allow_smoke=False, arm="formal", diagnostic=False):
                 batch_size=a.batch_size, max_prompt=a.max_prompt, max_new_tokens=a.max_new_tokens, seed=a.seed,
                 decoding=dict(do_sample=False) if diagnostic or a.greedy else SAMPLE,
                 presence_penalty=a.presence_penalty, loop=loop_config({}),
-                input_pairing="native image pair, no gland_code or offline references")
+                input_pairing="native image pair, no gland_code or offline references",
+                formal_protocol="generate_evidence_then_native_thinking_with_frozen_evidence",
+                max_evidence_tokens=a.max_evidence_tokens)
 
 
 def initialize_run(out, run):
@@ -338,13 +333,14 @@ def invalid_input(reason, arm, details=None):
 
 
 def generation_loop(out, entries, run, model_dir, adapter, prompt, *, blocked, diagnostic=False):
-    """Whole-batch immutable saves; deterministic restart at the same batch boundary."""
+    """Whole-batch immutable saves; formal runs freeze evidence before native Thinking."""
     from transformers import set_seed
     from runtime_v3 import generate_batch, prepare_prompt
     cfg = run["config"]
     raw = []
     p = model = None
     step = cfg["batch_size"]
+    formal = cfg["arm"]=="formal"
     for start in range(0, len(entries), step):
         batch = entries[start:start + step]
         path = out / "batches" / f"{start // step + 1:04d}.json"
@@ -367,7 +363,8 @@ def generation_loop(out, entries, run, model_dir, adapter, prompt, *, blocked, d
                     p, model = load_gpu(model_dir, adapter=adapter)
                     model.eval()
                 try:
-                    item = prepare_prompt(p, row, prompt, cfg["max_prompt"], arm=cfg["arm"])
+                    item = prepare_prompt(p, row, prompt, cfg["max_prompt"], arm=cfg["arm"],
+                                          phase="evidence" if formal else "native")
                 except (OSError, ValueError) as exc:
                     if str(exc).startswith("native image+text prompt"):
                         base.update(invalid_input("prompt_limit", cfg["arm"]))
@@ -380,16 +377,67 @@ def generation_loop(out, entries, run, model_dir, adapter, prompt, *, blocked, d
             if packed:
                 # The same entire batch (or no batch) is rerun after interruption.
                 set_seed((cfg["seed"] + start // step) % 2**32)
-                generated = generate_batch(model, p, packed, arm=cfg["arm"], cap=cfg["max_new_tokens"],
-                                           penalty=cfg["presence_penalty"], loop_cfg=cfg["loop"],
-                                           greedy=not cfg["decoding"]["do_sample"], evidence_stop=diagnostic)
-                for i, g in zip(valid, generated, strict=True):
-                    saved[i].update(g)
+                if formal:
+                    n=cfg["max_new_tokens"]
+                    if n<=1:
+                        raise ValueError("formal inference requires a budget of at least two tokens")
+                    e_path=out/"frozen_evidence_batches"/path.name
+                    frozen_keys=[list(keys[i]) for i in valid]
+                    if e_path.exists():
+                        evidence_checkpoint=read_json(e_path)
+                        if evidence_checkpoint["keys"]!=frozen_keys or len(evidence_checkpoint["records"])!=len(valid):
+                            raise ValueError("frozen evidence batch identity mismatch")
+                        evidence_batch=evidence_checkpoint["records"]
+                    else:
+                        evidence_batch=generate_batch(model,p,packed,arm="formal",
+                            cap=min(cfg.get("max_evidence_tokens",1024), n if diagnostic else n-1),
+                            penalty=cfg["presence_penalty"],loop_cfg=cfg["loop"],
+                            greedy=diagnostic or not cfg["decoding"]["do_sample"],evidence_stop=True)
+                        atomic(e_path,dict(keys=frozen_keys,records=evidence_batch))
+                    reason_packed,reason_frozen,reason_idx,budgets=[],[],[],[]
+                    for i,g in zip(valid,evidence_batch,strict=True):
+                        if diagnostic:
+                            saved[i].update(g)
+                            continue
+                        evidence=g["frozen_evidence"]
+                        saved[i].update(g,evidence_stage={k:v for k,v in g.items() if k!="parsed"},
+                                        reasoning_stage_attempted=False,total_generated_tokens=g["generated_tokens"])
+                        if not evidence:
+                            if g["finish_reason"] in ("evidence_stop","eos"):
+                                saved[i]["parsed"]["status"]="invalid_evidence"
+                            continue
+                        try:
+                            prompt_item=prepare_prompt(p,batch[i][0],prompt,cfg["max_prompt"],
+                                                       arm="formal",phase="reason",frozen=evidence)
+                        except ValueError as exc:
+                            if str(exc).startswith("native image+text prompt"):
+                                saved[i]["parsed"]["status"]="reason_prompt_limit"
+                                continue
+                            raise
+                        remaining=n-g["generated_tokens"]
+                        reason_packed.append(prompt_item);reason_frozen.append(evidence)
+                        reason_idx.append(i);budgets.append(remaining)
+                    if reason_packed:
+                        # Stage 2 sampling does not depend on whether stage 1 was restored from disk.
+                        set_seed((cfg["seed"]+start//step+0x5a17)%2**32)
+                        reason=generate_batch(model,p,reason_packed,arm="formal",cap=max(budgets),
+                                penalty=cfg["presence_penalty"],loop_cfg=cfg["loop"],row_caps=budgets,
+                                greedy=not cfg["decoding"]["do_sample"],frozen=reason_frozen)
+                        for i,g in zip(reason_idx,reason,strict=True):
+                            previous=saved[i]["evidence_stage"]["generated_tokens"]
+                            g.pop("frozen_evidence",None) # preserved only in the evidence-stage record
+                            saved[i].update(g,reasoning_stage_attempted=True,total_generated_tokens=previous+g["generated_tokens"])
+                else:
+                    generated = generate_batch(model,p,packed,arm=cfg["arm"],cap=cfg["max_new_tokens"],
+                                    penalty=cfg["presence_penalty"],loop_cfg=cfg["loop"],
+                                    greedy=not cfg["decoding"]["do_sample"])
+                    for i,g in zip(valid,generated,strict=True):
+                        saved[i].update(g)
             atomic(path, saved)
         raw.extend(saved)
         progress = {"split": run["split"], "completed": len(raw), "total": len(entries),
                     "batch": start // step + 1, "finish_counts_in_batch": dict(Counter(r["finish_reason"] for r in saved)),
-                    "generated_tokens_in_batch": sum(r["generated_tokens"] for r in saved)}
+                    "generated_tokens_in_batch": sum(r.get("total_generated_tokens",r["generated_tokens"]) for r in saved)}
         atomic(out / "progress.json", progress)
         print(json.dumps(progress, ensure_ascii=False), flush=True)
     return raw
@@ -476,7 +524,7 @@ def infer(a, cohort, blocked):
             thought,closing,visible=t.partition("</think>")
             loop=r.get("loop") or {}
             failure_rows.append(dict(case_id=z["case_id"],status=z["status"],stop_stage=z["stop_stage"],
-                tokens=r["generated_tokens"],detected_repeat_start=(loop["halt_at_token"]-loop["coverage"] if loop else ""),
+                tokens=r.get("total_generated_tokens",r["generated_tokens"]),detected_repeat_start=(loop["halt_at_token"]-loop["coverage"] if loop else ""),
                 repeat_period=loop.get("period",""),repeat_cycles=loop.get("cycles",""),
                 missing_think_close=int(not closing),answer_inside_think=int(bool(re.search(r"<answer>\s*(?:ACC|BCA|MEC|PA|WT)\s*</answer>",thought))),
                 answer_open_count=t.count("<answer>"),answer_close_count=t.count("</answer>"),
@@ -538,7 +586,7 @@ def draft_review(a, rows, blocked):
         atomic(out/"unreviewed_drafts.jsonl",draft,ndjson=True)
         atomic(out/"draft_summary.json",dict(exams=len(records),complete=sum(r["parsed"]["protocol_ok"] for r in records),
                                             statuses=dict(Counter(r["parsed"]["status"] for r in records)),
-                                            reviewed=0,warning="Model drafts. Must be independently reviewed and reconciled before --reviewed-train."))
+                                            reviewed=0,warning="Model drafts. Only independently reviewed visual evidence is optional SFT input; draft reasoning is never used."))
         print(json.dumps(read_json(out/"draft_summary.json"),ensure_ascii=False),flush=True)
 
 
@@ -602,6 +650,7 @@ def main(argv=None):
         sub.add_argument("--batch-size", type=positive, default=1)
         sub.add_argument("--max-new-tokens", type=positive, default=4096)
         sub.add_argument("--max-prompt", type=positive, default=4096)
+        sub.add_argument("--max-evidence-tokens", type=positive, default=1024)
         sub.add_argument("--presence-penalty", type=float, default=DEFAULT_PRESENCE)
         sub.add_argument("--greedy", action="store_true")
         sub.add_argument("--legacy-diagnostic",action="store_true",help="read old V3 adapter on train/validation only")
@@ -610,19 +659,16 @@ def main(argv=None):
     t = p.add_parser("train", help="fresh language-only BF16 LoRA")
     model(t)
     t.add_argument("--reviewed-train", type=Path)
-    t.add_argument("--boundary-only",action="store_true",help="diagnostic prefix-only training; cannot freeze/test")
-    t.add_argument("--supervise-reasoning",action="store_true",help="unmask reviewed rationale; default mask正文")
     au=p.add_parser("audit-supervision",help="train-only tokenizer audit, no weights or GPU")
     model(au)
     au.add_argument("--reviewed-train", type=Path)
-    au.add_argument("--supervise-reasoning",action="store_true")
     t.add_argument("--smoke", action="store_true")
     t.add_argument("--microbatch", type=positive, default=1)
     t.add_argument("--grad-accum", type=positive, default=8)
     t.add_argument("--max-length", type=positive, default=4096)
     t.add_argument("--epochs", type=positive, default=3)
-    t.add_argument("--rank", type=positive, default=64)
-    t.add_argument("--alpha", type=positive, default=128)
+    t.add_argument("--rank", type=positive, default=32)
+    t.add_argument("--alpha", type=positive, default=64)
     t.add_argument("--dropout", type=float, default=0.05)
     t.add_argument("--lr", type=float, default=1e-4)
     t.add_argument("--log-every", type=positive, default=10)
@@ -678,8 +724,7 @@ def main(argv=None):
         out.mkdir(parents=True,exist_ok=False)
         review=read_review(a.reviewed_train,{r["case_id"] for r in selected})
         proc=AutoProcessor.from_pretrained(str(a.model_dir),local_files_only=True)
-        audit=save_supervision(out,proc,[r for r in selected if r["case_id"] not in blocked],review,
-                               supervise_reasoning=a.supervise_reasoning)
+        audit=save_supervision(out,proc,[r for r in selected if r["case_id"] not in blocked],review)
         print(json.dumps(audit,ensure_ascii=False),flush=True)
     elif a.cmd == "train":
         train(a, selected, blocked)

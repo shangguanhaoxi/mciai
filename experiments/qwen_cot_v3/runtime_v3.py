@@ -8,7 +8,7 @@ import torch
 from torch.nn import functional as F
 from torch.utils.data import Dataset
 
-from data_v3 import STAGES, WEIGHTS, input_row, messages, target_layout, training_refs
+from data_v3 import INPUT_TAGS, STAGES, WEIGHTS, input_row, messages, target_layout, training_refs
 from generation import SAMPLE, TokenMonitor, presence_scores
 from model_data import SEQ, collate, image_pair, preprocess
 from parse_v3 import parse_output, segment_lengths, unique_block
@@ -27,7 +27,7 @@ def native_prefix(processor, msgs, *, thinking):
         raise ValueError("cannot find the native assistant generation prefix")
     suffix = rendered[at:]
     prefilled = suffix.rstrip().endswith("<think>")
-    if thinking != prefilled:
+    if thinking != prefilled or (not thinking and not suffix.endswith("<think>\n\n</think>\n\n")):
         raise ValueError("unexpected native Thinking prefix; verify the official template")
     item = preprocess(processor, msgs, generate=True, thinking=thinking)
     p = processor.tokenizer
@@ -59,9 +59,8 @@ def roles_for_offsets(chars, offsets, *, legacy=False):
     return result
 
 
-def completion_alignment(p, row, refs, kind, rationale=None, *, supervise_reasoning=False):
-    text, chars, eos, spans = target_layout(row, refs, kind, rationale,
-                                           supervise_reasoning=supervise_reasoning)
+def completion_alignment(p, row, refs, kind):
+    text, chars, eos, spans = target_layout(row, refs, kind)
     if not p.is_fast:
         raise ValueError("training requires tokenizer offset mapping")
     m = p(text, add_special_tokens=False, return_offsets_mapping=True)
@@ -69,7 +68,7 @@ def completion_alignment(p, row, refs, kind, rationale=None, *, supervise_reason
     if not ids or text_decode(p, ids) != text:
         raise ValueError("completion does not round-trip through native tokenizer")
     g = roles_for_offsets(chars, offsets)
-    old_text, old_chars, _, _ = target_layout(row, refs, kind, rationale, legacy=True)
+    old_text, old_chars, _, _ = target_layout(row, refs, kind, legacy=True)
     if old_text != text:
         raise AssertionError("boundary correction must not change target text")
     old = roles_for_offsets(old_chars, offsets, legacy=True)
@@ -84,10 +83,10 @@ def completion_alignment(p, row, refs, kind, rationale=None, *, supervise_reason
             raise ValueError(f"required supervision lost at {name}")
     if eos:
         check_span("formal_answer", {3})
-        for name in ("reason_close", "think_close", "answer_open", "answer_close"):
+        for name in ("answer_open", "answer_close"):
             check_span(name, {0,3})  # a trusted answer may share a structural token
-        if not supervise_reasoning and any(g[i] >= 0 for i in touching("rationale")):
-            raise ValueError("masked reviewed context unexpectedly receives direct loss")
+        if 4 in g or "<think>" in text or "</think>" in text:
+            raise ValueError("joint target may not supervise any native Thinking tokens")
     if kind == "evidence" and 0 not in g:
         raise ValueError("evidence structure lost tokenizer alignment")
     boundary = []
@@ -106,22 +105,19 @@ def completion_alignment(p, row, refs, kind, rationale=None, *, supervise_reason
     audit = dict(view="formal" if eos else "prefix",
                  tokens=dict(Counter(STAGES[x] for x in g if x>=0)),
                  supervised_eos=int(eos),
-                 rationale_context_tokens=len(touching("rationale")) if eos else 0,
+                 rationale_context_tokens=0,
                  boundaries=boundary, continuation_tokens=len(ids))
     return ids, g, audit
 
 
-def align_target(processor, row, prompt, max_length, kind, *, reviewed=None, loader=image_pair,
-                 supervise_reasoning=False):
+def align_target(processor, row, prompt, max_length, kind, *, reviewed=None, loader=image_pair):
     review = reviewed or {}
     refs, origins = training_refs(row, review.get("visual"))
     if kind!="evidence":
         raise ValueError("Only the formal CoT training view is supported")
-    rationale = review.get("differential_reasoning")
-    ids, g, audit = completion_alignment(processor.tokenizer, row, refs, kind, rationale,
-                                          supervise_reasoning=supervise_reasoning)
+    ids, g, audit = completion_alignment(processor.tokenizer, row, refs, kind)
     prefix, _ = native_prefix(processor, messages(input_row(row), prompt, loader(input_row(row)),
-                                                 "formal"), thinking=True)
+                                                 "formal"), thinking=False)
     lead = prefix["input_ids"].clone()
     n = lead.numel() + len(ids)
     if n > max_length:
@@ -139,10 +135,9 @@ def align_target(processor, row, prompt, max_length, kind, *, reviewed=None, loa
 
 
 class TrainingViews(Dataset):
-    def __init__(self, rows, processor, prompt, max_length, reviewed, *, supervise_reasoning=False):
+    def __init__(self, rows, processor, prompt, max_length, reviewed):
         self.rows, self.processor, self.prompt = rows, processor, prompt
         self.max_length, self.reviewed = max_length, reviewed
-        self.supervise_reasoning = supervise_reasoning
 
     def __len__(self):
         return len(self.rows)
@@ -152,8 +147,7 @@ class TrainingViews(Dataset):
         kind = "evidence"
         try:
             return align_target(self.processor, row, self.prompt, self.max_length, kind,
-                                reviewed=self.reviewed.get(row["case_id"]),
-                                supervise_reasoning=self.supervise_reasoning)[0]
+                                reviewed=self.reviewed.get(row["case_id"]))[0]
         except (OSError, ValueError, RuntimeError) as exc:
             detail = str(exc) if str(exc).startswith("training sequence") else type(exc).__name__
             raise RuntimeError(f"training position {index + 1}, view {kind}: {detail}") from None
@@ -193,9 +187,14 @@ def supervised_loss(model, batch, *, with_views=False):
     gidx = groups[selected]
     sums = ce.new_zeros((labels.shape[0], len(STAGES))).index_put_((bidx, gidx), ce, accumulate=True)
     counts = ce.new_zeros(sums.shape).index_put_((bidx, gidx), torch.ones_like(ce), accumulate=True)
-    w = counts.gt(0) * ce.new_tensor(WEIGHTS)
+    # Exact V1: stage means first; normalize only present semantic groups.
+    # Structure is a separate additive term, never in the normalizer.
     means = sums / counts.clamp_min(1)
-    loss = ((w * means).sum(1) / w.sum(1)).mean()
+    w = counts[:, 1:].gt(0) * ce.new_tensor(WEIGHTS[1:])
+    normalizer=w.sum(1)
+    if not bool(normalizer.gt(0).all()):
+        raise ValueError("missing all factual/label groups")
+    loss = ((w * means[:, 1:]).sum(1) / normalizer + WEIGHTS[0]*means[:, 0]).mean()
     stats = {name: [float(sums[:, i].sum().detach()), int(counts[:, i].sum())]
              for i, name in enumerate(STAGES) if bool(counts[:, i].sum())}
     if with_views:
@@ -210,15 +209,49 @@ def supervised_loss(model, batch, *, with_views=False):
     return loss, stats
 
 
-def prepare_prompt(processor, row, prompt, max_prompt, *, arm="formal", loader=image_pair):
-    item, prefilled = native_prefix(processor, messages(row, prompt, loader(row), arm), thinking=True)
+REASON_PROMPT=(
+    "你正在完成涎腺肿瘤超声研究中的五分类任务。图1灰阶，图2彩色多普勒。"
+    "上一阶段的证据已固定；不要重写或修改证据、不要再输出证据区块。"
+    "你可以回看原图与初诊资料。发现新所见或纠正时，在推理里写明回看补充或回看修正和来源。"
+    "原生思考区只写一个 <differential_reasoning> 区块，用中文比较支持、反对及不确定。"
+    "候选为 ACC（腺样囊性癌）、BCA（基底细胞腺瘤）、MEC（黏液表皮样癌）、"
+    "PA（多形性腺瘤）、WT（沃辛瘤）。关闭原生思考后只写唯一的 <answer>类别代码</answer>。\n"
+)
+def frozen_evidence(text,finish):
+    if finish not in ("eos","evidence_stop"):
+        return None
+    stripped=text.lstrip()
+    body=unique_block(stripped,"evidence")
+    if body is None or not stripped.startswith("<evidence>"):
+        return None
+    whole=stripped[:stripped.index("</evidence>")+len("</evidence>")]
+    parsed=parse_output(whole,prefilled=True,finish_reason="evidence_stop")
+    if not parsed["evidence_structural_ok"]:
+        return None
+    if any(INPUT_TAGS.search(v) for g in parsed["evidence"].values() for v in g.values()):
+        return None
+    return whole
+
+def prepare_prompt(processor, row, prompt, max_prompt, *, arm="formal", loader=image_pair,
+                   phase="native", frozen=None):
+    image=loader(row)
+    msgs=messages(row,prompt,image,arm)
+    if phase=="evidence":
+        msgs[0]["content"][-1]["text"]+="\n本次仅执行证据整理，关闭 </evidence> 后直接结束，不要输出 <answer> 或诊断。"
+    if phase=="reason":
+        if arm!="formal" or frozen is None or frozen_evidence(frozen,"evidence_stop")!=frozen:
+            raise ValueError("reasoning requires valid frozen first-pass evidence")
+        note=row["outpatient_text"]
+        msgs[0]["content"][-1]["text"]=(REASON_PROMPT+"\n已冻结证据：\n"+frozen+
+              "\n\n门诊初诊原文\n<outpatient_text>\n"+note+"\n</outpatient_text>")
+    item,prefilled=native_prefix(processor,msgs,thinking=phase not in ("evidence","joint"))
     if item["input_ids"].numel() > max_prompt:
         raise ValueError("native image+text prompt exceeds max_prompt; no truncation")
-    return item, prefilled
+    return item,prefilled
 
 
 def generate_batch(model, processor, packed, *, arm, cap, penalty, loop_cfg, greedy=False,
-                   evidence_stop=False, test_logits_processor=None):
+                   evidence_stop=False, test_logits_processor=None, frozen=None, row_caps=None):
     """Call generate exactly once; stop repetition/evidence at row granularity."""
     from transformers import GenerationConfig, LogitsProcessor, LogitsProcessorList, StoppingCriteria, StoppingCriteriaList
     p = processor.tokenizer
@@ -231,7 +264,10 @@ def generate_batch(model, processor, packed, *, arm, cap, penalty, loop_cfg, gre
     batch = {k: v.to(device) for k, v in collate([item for item, _ in packed], pad, left=True).items()}
     width = batch["input_ids"].shape[-1]
     monitor = TokenMonitor(len(packed), width, eos, loop_cfg)
+    if row_caps is not None and (len(row_caps)!=len(packed) or min(row_caps)<1 or max(row_caps)>cap):
+        raise ValueError("invalid per-case continuation budgets")
     stopped = [None] * len(packed)
+    limited = [None] * len(packed)
     last_check = 0
 
     class Stop(StoppingCriteria):
@@ -239,9 +275,13 @@ def generate_batch(model, processor, packed, *, arm, cap, penalty, loop_cfg, gre
             nonlocal last_check
             hits = monitor.scan(input_ids)
             step = input_ids.shape[-1] - width
-            if not evidence_stop:
-                return hits
-            if step >= last_check + 8:
+            if row_caps is not None and step in row_caps:
+                hits = monitor.scan(input_ids,final=True)
+                for i,budget in enumerate(row_caps):
+                    if step==budget and not monitor.ended[i] and not monitor.scanners[i].hit:
+                        limited[i]=step
+                        monitor.ended[i]=True
+            if evidence_stop and step >= last_check + 8:
                 suffix = input_ids[:, width:].tolist()
                 for i, ids in enumerate(suffix):
                     if stopped[i] is None and not monitor.ended[i] and not monitor.scanners[i].hit:
@@ -250,7 +290,9 @@ def generate_batch(model, processor, packed, *, arm, cap, penalty, loop_cfg, gre
                             stopped[i] = step
                             monitor.ended[i] = True
                 last_check = step
-            return hits | torch.tensor([at is not None for at in stopped], device=input_ids.device)
+            if not evidence_stop and row_caps is None:
+                return hits
+            return hits | torch.tensor([a is not None or b is not None for a,b in zip(stopped,limited)],device=input_ids.device)
 
     class Presence(LogitsProcessor):
         def __call__(self, ids, scores):
@@ -275,7 +317,8 @@ def generate_batch(model, processor, packed, *, arm, cap, penalty, loop_cfg, gre
     device_name = torch.cuda.get_device_name(device) if device.type == "cuda" else "CPU"
     result = []
     for i, ids in enumerate(output[:, width:].tolist()):
-        end = next((j for j, token in enumerate(ids) if token in eos), None)
+        real=ids[:limited[i]] if limited[i] is not None else ids
+        end = next((j for j, token in enumerate(real) if token in eos), None)
         hit = monitor.scanners[i].hit
         if hit:
             observed = ids[:monitor.notified[i]]
@@ -288,17 +331,20 @@ def generate_batch(model, processor, packed, *, arm, cap, penalty, loop_cfg, gre
         elif end is not None:
             observed, effective, finish = ids[:end + 1], ids[:end], "eos"
         else:
-            observed = effective = ids
-            finish = "max_new_tokens" if len(ids) == cap else "unexpected_stop"
+            observed = effective = real
+            finish = "max_new_tokens" if limited[i] is not None or len(ids) == cap else "unexpected_stop"
         suffix = text_decode(p, effective)
         raw = text_decode(p, observed)
         prefilled = packed[i][1]
-        parsed = parse_output(suffix, prefilled=prefilled, finish_reason=finish, arm=arm)
+        evidence=(frozen_evidence(suffix,finish) if evidence_stop and not prefilled else None)
+        logical=(frozen[i]+"\n"+suffix if frozen is not None else evidence or suffix)
+        parsed = parse_output(logical, prefilled=prefilled or evidence_stop,finish_reason=finish,arm=arm)
         result.append(dict(parsed=parsed, raw_generation=raw, generated_token_ids=observed,
                            generated_tokens=len(observed), finish_reason=finish, prefilled=prefilled,
                            eos_token_ids=eos, pad_token_id=pad, loop=hit, batch_seconds=seconds,
                            peak_allocated_mib=peak, device_name=device_name,
-                           stage_token_lengths_approx=segment_lengths(p, suffix, prefilled, arm)))
+                           stage_token_lengths_approx=segment_lengths(p, logical, prefilled or evidence_stop, arm),
+                           frozen_evidence=evidence))
     return result
 
 

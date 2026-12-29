@@ -231,10 +231,10 @@ def report(out,r,blind=False,review=None):
                             visual_ok=z.get("visual_ok",False),clinical_ok=z.get("clinical_ok",False),
                             answer_ok=z.get("answer_ok",False),protocol_ok=z.get("protocol_ok",False),
                             evidence_without_answer=bool(z.get("evidence_structural_ok") and not z.get("answer_ok")),
-                            tokens=raw.get("generated_tokens")))
+                            tokens=raw.get("total_generated_tokens",raw.get("generated_tokens"))))
         group="protocol_complete" if z.get("protocol_ok") else why or "other"
         bucket=status_time.setdefault(group,{})
-        for k,v in {**raw.get("stage_token_lengths_approx",{}),"total":raw.get("generated_tokens")}.items():
+        for k,v in {**raw.get("stage_token_lengths_approx",{}),"total":raw.get("total_generated_tokens",raw.get("generated_tokens"))}.items():
             if v is not None and (v>0 or k=="total"):
                 bucket.setdefault(k,[]).append(v)
     metrics.update(split=split,batch_size=run["config"]["batch_size"],complete=locked and len(g)==len(cohort),
@@ -281,7 +281,7 @@ def paired(cohort,first,second):
     for r in cohort:
         cid,y=r["case_id"],r["subtype"]
         f,s=pred(fg,fp,cid),pred(sg,sp,cid)
-        a,b=fg[cid].get("generated_tokens"),sg[cid].get("generated_tokens")
+        a,b=(r.get("total_generated_tokens",r.get("generated_tokens")) for r in (fg[cid],sg[cid]))
         ft=fg[cid]["finish_reason"]=="max_new_tokens"
         st=sg[cid]["finish_reason"]=="max_new_tokens"
         trans="formal_only_correct" if f==y!=s else "direct_only_correct" if s==y!=f else "both_correct" if f==s==y else "neither_correct"

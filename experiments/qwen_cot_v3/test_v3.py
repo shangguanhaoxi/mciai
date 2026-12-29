@@ -73,11 +73,10 @@ class ContractTests(unittest.TestCase):
         self.assertEqual(roles_for_offsets(chars,offsets),[1,-1,-1,0,3])
         self.assertEqual(roles_for_offsets(chars,offsets,legacy=True),[-1,-1,-1,0,3])
 
-    def test_formal_coverage_gate(self):
-        with self.assertRaisesRegex(ValueError,"formal_answer_exams=0"):
-            gate_training([row()],{},False)
-        self.assertEqual(gate_training([row()],{},True)["prefix_exams"],1)
-        self.assertEqual(gate_training([row()],{"100":{"differential_reasoning":"已审核的合成测试文本"}},False)["formal_answer_exams"],1)
+    def test_formal_coverage_does_not_depend_on_reviewed_reasoning(self):
+        coverage=gate_training([row()],{})
+        self.assertEqual(coverage["formal_answer_exams"],1)
+        self.assertEqual(coverage["prefix_exams"],0)
 
     def test_source_supervision_and_no_fake_reasoning(self):
         r = row()
@@ -92,12 +91,12 @@ class ContractTests(unittest.TestCase):
         for g in ("bmode", "cdfi"):
             self.assertNotIn("other", vals[g])
         text, groups, eos = target(r, vals, "evidence")
-        self.assertFalse(eos)
-        self.assertTrue(text.endswith("<differential_reasoning>"))
+        self.assertTrue(eos)
+        self.assertTrue(text.endswith("<answer>"+r["subtype"]+"</answer>"))
         self.assertNotIn("</differential_reasoning>", text)
         self.assertNotIn("</think>", text)
-        self.assertNotIn("<answer>", text)
-        self.assertNotIn(3, groups)
+        self.assertNotIn("<differential_reasoning>",text)
+        self.assertIn(3, groups)
         self.assertNotIn(4, groups)
         at = text.index('"site":"未提供"') + len('"site":')
         self.assertEqual(groups[at:at+len('"未提供"')], [0,-1,-1,-1,0])
@@ -135,8 +134,7 @@ class ContractTests(unittest.TestCase):
                 read_review(r, {"100"})
             self.assertIn("200", read_review(r, {"200"}))
             r.write_text(stable(dict(case_id="200", reviewed=True, differential_reasoning="存在不确定性")))
-            with self.assertRaisesRegex(ValueError, "all image fields"):
-                read_review(r, {"200"})
+            self.assertEqual(read_review(r,{"200"}),{})
 
     def test_good_native_both_modes_and_bad_think(self):
         p = parse_output(complete(), prefilled=True, finish_reason="eos")
@@ -319,16 +317,20 @@ class TinyQwenTests(unittest.TestCase):
             state = {k: v.clone() for k, v in base.state_dict().items()}
             model, _, _ = lora_model(base, rank=2, alpha=4, dropout=0)
             text = prompt_text()
-            prefix, prefilled = prepare_prompt(p, input_row(r), text, 4096)
-            self.assertTrue(prefilled)
-            for kind, required in (("evidence", {0, 1, 2}),):
+            prefix, prefilled = prepare_prompt(p, input_row(r), text, 4096,phase="joint")
+            self.assertFalse(prefilled)
+            for kind, required in (("evidence", {0, 1, 2, 3}),):
                 item, provenance = align_target(p, r, text, 4096, kind)
                 self.assertEqual(set(item["groups"].tolist()) - {-1}, required)
                 self.assertTrue(torch.all(item["labels"][item["groups"] < 0] == -100))
                 if kind == "evidence":
                     self.assertTrue(torch.equal(item["input_ids"][:prefix["input_ids"].numel()], prefix["input_ids"]))
                     self.assertTrue(torch.equal(item["image_grid_thw"], prefix["image_grid_thw"]))
-                    self.assertFalse(eos_marker(p.tokenizer) in item["input_ids"][prefix["input_ids"].numel():].tolist())
+                    self.assertEqual(item["input_ids"][-1].item(),eos_marker(p.tokenizer))
+                    self.assertEqual(item["groups"][-1].item(),0)
+                    lead=prefix["input_ids"].numel()
+                    self.assertTrue(torch.all(item["labels"][:lead]==-100))
+                    self.assertNotIn("<think>",p.tokenizer.decode(item["input_ids"][lead:].tolist()))
             from data_v3 import LABELS, STAGES, WEIGHTS
             from runtime_v3 import completion_alignment, TrainingViews
             ref,_=training_refs(r)
@@ -336,13 +338,11 @@ class TinyQwenTests(unittest.TestCase):
             review={"visual":vis,"differential_reasoning":"证据有限，仍需鉴别。"}
             for label in LABELS:
                 case={**r,"subtype":label}
-                for unmask in (False,True):
-                    ids,roles,au=completion_alignment(p.tokenizer,case,training_refs(case,vis)[0],
-                        "evidence",review["differential_reasoning"],supervise_reasoning=unmask)
-                    self.assertEqual(ids[-1],eos_marker(p.tokenizer))
-                    self.assertEqual(au["supervised_eos"],1)
-                    self.assertGreater(au["tokens"]["formal_answer"],0)
-                    self.assertEqual(bool(au["tokens"].get("reason")),unmask)
+                ids,roles,au=completion_alignment(p.tokenizer,case,training_refs(case,vis)[0],"evidence")
+                self.assertEqual(ids[-1],eos_marker(p.tokenizer))
+                self.assertEqual(au["supervised_eos"],1)
+                self.assertGreater(au["tokens"]["formal_answer"],0)
+                self.assertNotIn("reason",au["tokens"])
             full=align_target(p,r,text,4096,"evidence",reviewed=review)[0]
             self.assertIn(3,full["groups"].tolist())
             self.assertNotIn(4,full["groups"].tolist())
@@ -351,7 +351,7 @@ class TinyQwenTests(unittest.TestCase):
             self.assertEqual(len(prefix_ds),1)
             self.assertEqual(len(formal_ds),1)
             items = [prefix_ds[0],formal_ds[0]]
-            self.assertNotIn(3,items[0]["groups"].tolist())
+            self.assertIn(3,items[0]["groups"].tolist())
             self.assertIn(3,items[1]["groups"].tolist())
             self.assertTrue(torch.equal(items[1]["input_ids"],full["input_ids"]))
             bb = collate(items, p.tokenizer.pad_token_id)
@@ -365,13 +365,21 @@ class TinyQwenTests(unittest.TestCase):
                 expected=[]
                 for ix in range(len(items)):
                     weighted=[]; denom=0.0
-                    for group,w in enumerate(WEIGHTS):
+                    structure=bb["groups"][ix,1:]==0
+                    for group,w in enumerate(WEIGHTS[1:],1):
                         keep=bb["groups"][ix,1:]==group
                         if keep.any():
                             weighted.append(w*F.cross_entropy(logits[ix,:-1][keep].float(),bb["labels"][ix,1:][keep]))
                             denom+=w
-                    expected.append(sum(weighted)/denom)
+                    expected.append(sum(weighted)/denom+0.05*F.cross_entropy(
+                        logits[ix,:-1][structure].float(),bb["labels"][ix,1:][structure]))
                 reference=torch.stack(expected).mean()
+                from model_data import weighted_loss as v1_weighted_loss
+                remapped=bb["groups"].clone()
+                for a_idx,v1_idx in enumerate((4,0,1,3,2)):
+                    remapped[bb["groups"]==a_idx]=v1_idx
+                v1_reference=v1_weighted_loss(logits,bb["labels"],remapped)
+                self.assertTrue(torch.allclose(reference,v1_reference,rtol=1e-5,atol=1e-6))
             self.assertTrue(torch.allclose(loss.detach(),reference,rtol=1e-4,atol=1e-5))
             # Isolated formal answer gradients through selected logits.
             isolated=collate([full],p.tokenizer.pad_token_id)
@@ -388,7 +396,9 @@ class TinyQwenTests(unittest.TestCase):
             keep[:,marker]=True
             closure["labels"]=closure["labels"].masked_fill(~keep,-100)
             closure["groups"]=closure["groups"].masked_fill(~keep,-1)
-            eos_loss,_=supervised_loss(model,closure)
+            cl=model(**{k:v for k,v in closure.items() if k not in ("labels","groups")},
+                     logits_to_keep=torch.tensor([marker-1]),use_cache=False).logits
+            eos_loss=F.cross_entropy(cl[:,0].float(),closure["labels"][:,marker])
             eos_loss.backward()
             self.assertTrue(any(x.grad is not None and x.grad.abs().sum()>0 for x in model.parameters() if x.requires_grad))
             model.zero_grad(set_to_none=True)
@@ -403,7 +413,7 @@ class TinyQwenTests(unittest.TestCase):
             fresh = Qwen3_5ForConditionalGeneration(cfg)
             fresh.load_state_dict(state)
             reloaded = PeftModel.from_pretrained(fresh, root/"adapter").eval()
-            unforced = generate_batch(reloaded, p, [(prefix, True)], arm="formal", cap=4, penalty=1.5,
+            unforced = generate_batch(reloaded, p, [(prefix, False)], arm="formal", cap=4, penalty=1.5,
                                       loop_cfg={}, greedy=True)
             self.assertTrue(unforced[0]["generated_token_ids"])
             from utility_v3 import scorer_message, score_messages, sequences
@@ -413,19 +423,44 @@ class TinyQwenTests(unittest.TestCase):
                 lp = score_messages(reloaded, p, scorer_message(r["outpatient_text"], images, synthetic_visual, cond),
                                     4096, sequences(p.tokenizer))
                 self.assertAlmostEqual(sum(np.exp(v) for v in lp.values()), 1.0, places=6)
-            # Force a legal synthetic suffix through real generation to test
-            # Qwen's pipeline and parser/EOS; not a test of learned accuracy.
-            planned = p.tokenizer.encode(complete(), add_special_tokens=False)+[eos_marker(p.tokenizer)]
-            width = prefix["input_ids"].numel()
-            class Force(LogitsProcessor):
-                def __call__(self, ids, scores):
-                    scores.fill_(-torch.inf)
-                    scores[:, planned[ids.shape[1]-width]] = 0
-                    return scores
-            out = generate_batch(reloaded, p, [(prefix, True)], arm="formal", cap=len(planned),
-                                 penalty=1.5, loop_cfg={}, greedy=True, test_logits_processor=Force())
-            self.assertEqual(out[0]["finish_reason"], "eos")
-            self.assertTrue(out[0]["parsed"]["protocol_ok"])
+            # Actual formal orchestration, with real generate and synthetic
+            # forced continuations; this is not a learned-accuracy test.
+            from unittest.mock import patch
+            from run_v3 import generation_loop
+            full_text=complete()
+            evidence=full_text.split("</evidence>",1)[0].strip()+"</evidence>"
+            reasoning=full_text.split("</evidence>",1)[1]
+            called=[]
+            def forced(m,proc,packed,**kw):
+                first=kw.get("evidence_stop",False)
+                if first:
+                    self.assertFalse(any(x[1] for x in packed))
+                else:
+                    self.assertTrue(all(x[1] for x in packed))
+                    self.assertEqual(kw["frozen"],[evidence])
+                width=max(x[0]["input_ids"].numel() for x in packed)
+                planned=p.tokenizer.encode(evidence if first else reasoning,
+                                             add_special_tokens=False)+[eos_marker(p.tokenizer)]
+                class Force(LogitsProcessor):
+                    def __call__(self, ids, scores):
+                        scores.fill_(-torch.inf)
+                        at=ids.shape[1]-width
+                        scores[:,planned[min(at,len(planned)-1)]]=0
+                        return scores
+                called.append(first)
+                return generate_batch(m,proc,packed,**kw,test_logits_processor=Force())
+            run={"split":"train","config":dict(arm="formal",batch_size=1,max_prompt=4096,
+                    max_new_tokens=4096,max_evidence_tokens=1024,presence_penalty=1.5,
+                    seed=42,loop={},decoding={"do_sample":False})}
+            with patch("run_v3.load_gpu",return_value=(p,reloaded)),patch("runtime_v3.generate_batch",side_effect=forced):
+                result=generation_loop(root/"run",[(input_row(r),"formal")],run,None,None,text,blocked={})[0]
+            self.assertEqual(called,[True,False])
+            self.assertTrue((root/"run"/"frozen_evidence_batches"/"0001.json").is_file())
+            self.assertEqual(result["finish_reason"],"eos")
+            self.assertTrue(result["parsed"]["protocol_ok"])
+            self.assertNotIn("<evidence>",result["raw_generation"])
+            self.assertIn("<evidence>",result["evidence_stage"]["raw_generation"])
+            self.assertLessEqual(result["total_generated_tokens"],4096)
 
 
 if __name__ == "__main__":
