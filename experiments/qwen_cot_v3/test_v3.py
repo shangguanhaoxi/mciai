@@ -13,7 +13,7 @@ from data_v3 import (FIELDS, clinical_reference, input_risks, input_row, load_co
                      prompt_text, stable, target, training_refs, read_review)
 from evaluate_v3 import classification, diagnostic_edits, diagnostic_summary, shape_distortion
 from parse_v3 import parse_output
-from run_v3 import freeze, lock_outputs, atomic
+from run_v3 import freeze, lock_outputs, atomic, VERSION, gate_training, supervision_audit
 
 
 def row(cid="100", pid="P1", subtype="PA"):
@@ -66,6 +66,19 @@ class ContractTests(unittest.TestCase):
         self.assertIn("label_or_path_in_note", input_risks({**r, "outpatient_text": "病理证实多形性腺瘤"}))
         self.assertIn("embedded_reference_section", input_risks({**r, "outpatient_text": "超声报告：回声不均匀"}))
 
+    def test_structure_mask_preserves_only_trusted_content(self):
+        from runtime_v3 import roles_for_offsets
+        offsets=[(0,2),(2,4),(4,6),(6,8),(8,9)]
+        chars=[0,1,0,-1,1,2,0,0,3]
+        self.assertEqual(roles_for_offsets(chars,offsets),[1,-1,-1,0,3])
+        self.assertEqual(roles_for_offsets(chars,offsets,legacy=True),[-1,-1,-1,0,3])
+
+    def test_formal_coverage_gate(self):
+        with self.assertRaisesRegex(ValueError,"formal_answer_exams=0"):
+            gate_training([row()],{},False)
+        self.assertEqual(gate_training([row()],{},True)["prefix_exams"],1)
+        self.assertEqual(gate_training([row()],{"100":{"differential_reasoning":"已审核的合成测试文本"}},False)["formal_answer_exams"],1)
+
     def test_source_supervision_and_no_fake_reasoning(self):
         r = row()
         vals, sources = training_refs(r)
@@ -87,7 +100,7 @@ class ContractTests(unittest.TestCase):
         self.assertNotIn(3, groups)
         self.assertNotIn(4, groups)
         at = text.index('"site":"未提供"') + len('"site":')
-        self.assertEqual(groups[at:at+len('"未提供"')], [-1] * len('"未提供"'))
+        self.assertEqual(groups[at:at+len('"未提供"')], [0,-1,-1,-1,0])
         self.assertEqual(target(r, vals, "label"), ("PA", [3, 3], False))
         self.assertFalse(training_refs({**r, "flags_json": '{"flag_multi_lesion":true}'})[0]["bmode"])
 
@@ -223,15 +236,20 @@ class ContractTests(unittest.TestCase):
     def test_freeze_refuses_unlocked_or_modified_results(self):
         with TemporaryDirectory() as t:
             p = Path(t)
-            cfg = {"version": "qwen_cot_v3_v1"}
+            cfg = {"version": VERSION,"arm":"formal","diagnostic_adapter":False}
             ids = [str(i) for i in range(79)]
             atomic(p/"run.json", {"split":"validation", "config":cfg, "case_ids":ids})
-            recs = [{"case_id": cid, "split":"validation", "condition":"formal", "parsed":{}} for cid in ids]
+            recs = [{"case_id": cid, "split":"validation", "condition":"formal", "parsed":{"protocol_ok":True,"answer_ok":True}} for cid in ids]
             lock_outputs(p, recs)
             atomic(p/"metrics.json", {"exams":79})
             args = SimpleNamespace(validation_run=p, out=p/"freeze.json")
             freeze(args)
             self.assertTrue(args.out.exists())
+            for name in ("generation_lock.json","generations.jsonl","parsed.jsonl"):
+                (p/name).unlink()
+            lock_outputs(p,[{**r,"parsed":{"protocol_ok":False,"answer_ok":False}} for r in recs])
+            with self.assertRaisesRegex(ValueError,"zero legal"):
+                freeze(SimpleNamespace(validation_run=p,out=p/"zero.json"))
             atomic(p/"generations.jsonl", [], ndjson=True)
             with self.assertRaises(ValueError):
                 freeze(SimpleNamespace(validation_run=p, out=p/"bad.json"))
@@ -306,12 +324,63 @@ class TinyQwenTests(unittest.TestCase):
                     self.assertTrue(torch.equal(item["input_ids"][:prefix["input_ids"].numel()], prefix["input_ids"]))
                     self.assertTrue(torch.equal(item["image_grid_thw"], prefix["image_grid_thw"]))
                     self.assertFalse(eos_marker(p.tokenizer) in item["input_ids"][prefix["input_ids"].numel():].tolist())
-            items = [align_target(p, r, text, 4096, k)[0] for k in ("evidence", "label")]
+            from data_v3 import LABELS, STAGES, WEIGHTS
+            from runtime_v3 import completion_alignment
+            ref,_=training_refs(r)
+            vis={g:{k:ref[g].get(k,"无法评估") if k!="other" else "" for k in FIELDS[g]} for g in ("bmode","cdfi")}
+            review={"visual":vis,"differential_reasoning":"证据有限，仍需鉴别。"}
+            for label in LABELS:
+                case={**r,"subtype":label}
+                for unmask in (False,True):
+                    ids,roles,au=completion_alignment(p.tokenizer,case,training_refs(case,vis)[0],
+                        "evidence",review["differential_reasoning"],supervise_reasoning=unmask)
+                    self.assertEqual(ids[-1],eos_marker(p.tokenizer))
+                    self.assertEqual(au["supervised_eos"],1)
+                    self.assertGreater(au["tokens"]["formal_answer"],0)
+                    self.assertEqual(bool(au["tokens"].get("reason")),unmask)
+            full=align_target(p,r,text,4096,"evidence",reviewed=review)[0]
+            self.assertIn(5,full["groups"].tolist())
+            self.assertNotIn(4,full["groups"].tolist())
+            items = [align_target(p, r, text, 4096, k)[0] for k in ("evidence", "label")]+[full]
             bb = collate(items, p.tokenizer.pad_token_id)
             optim = torch.optim.AdamW([x for x in model.parameters() if x.requires_grad], lr=1e-3)
             loss, stats = supervised_loss(model, bb)
             self.assertTrue(torch.isfinite(loss))
-            self.assertTrue({"visual", "clinical", "answer", "structure"} <= stats.keys())
+            self.assertIn("formal_answer",stats)
+            with torch.no_grad():
+                logits=model(**{k:v for k,v in bb.items() if k not in ("labels","groups")},use_cache=False).logits
+                import torch.nn.functional as F
+                expected=[]
+                for ix in range(len(items)):
+                    weighted=[]; denom=0.0
+                    for group,w in enumerate(WEIGHTS):
+                        keep=bb["groups"][ix,1:]==group
+                        if keep.any():
+                            weighted.append(w*F.cross_entropy(logits[ix,:-1][keep].float(),bb["labels"][ix,1:][keep]))
+                            denom+=w
+                    expected.append(sum(weighted)/denom)
+                reference=torch.stack(expected).mean()
+            self.assertTrue(torch.allclose(loss.detach(),reference,rtol=1e-4,atol=1e-5))
+            # Isolated formal answer gradients through selected logits.
+            isolated=collate([full],p.tokenizer.pad_token_id)
+            isolated["labels"]=isolated["labels"].masked_fill(isolated["groups"]!=5,-100)
+            isolated["groups"]=isolated["groups"].masked_fill(isolated["labels"]==-100,-1)
+            ans_loss,_=supervised_loss(model,isolated)
+            ans_loss.backward()
+            self.assertTrue(any(x.grad is not None and x.grad.abs().sum()>0 for x in model.parameters() if x.requires_grad))
+            model.zero_grad(set_to_none=True)
+            # Final closure/EOS positions alone must also reach LoRA.
+            marker=len(full["input_ids"])-1
+            closure=collate([full],p.tokenizer.pad_token_id)
+            keep=torch.zeros_like(closure["labels"],dtype=torch.bool)
+            keep[:,marker]=True
+            closure["labels"]=closure["labels"].masked_fill(~keep,-100)
+            closure["groups"]=closure["groups"].masked_fill(~keep,-1)
+            eos_loss,_=supervised_loss(model,closure)
+            eos_loss.backward()
+            self.assertTrue(any(x.grad is not None and x.grad.abs().sum()>0 for x in model.parameters() if x.requires_grad))
+            model.zero_grad(set_to_none=True)
+            self.assertTrue({"visual", "clinical", "aux_answer", "structure"} <= stats.keys())
             self.assertNotIn("reason", stats)
             loss.backward()
             self.assertTrue(any(x.grad is not None and x.grad.abs().sum() > 0 for x in model.parameters() if x.requires_grad))
