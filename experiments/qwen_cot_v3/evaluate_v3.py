@@ -173,7 +173,7 @@ def score(cohort, generation, parsed, *, arm="formal"):
         cutoffs[str(g["finish_reason"])][p["stop_stage"]] += 1
         for name, n in g.get("stage_token_lengths_approx", {}).items():
             lengths[name].append(n)
-        if arm == "formal":
+        if arm in ("formal", "visible-cot"):
             a = case_audit(row, p["evidence"], p)
             audits.append(a)
             for name, val in a["flags"].items():

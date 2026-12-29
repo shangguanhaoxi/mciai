@@ -41,6 +41,36 @@ def complete(evidence=None, answer="PA"):
 
 
 class ContractTests(unittest.TestCase):
+    def test_visible_cot_contract_and_gate(self):
+        from types import SimpleNamespace
+        from run_v3 import evidence_prefill
+        args=dict(arm="visible-cot",frozen=None,require_smoke_pass=False,prefill_evidence=False)
+        self.assertEqual(evidence_prefill(SimpleNamespace(split="train",**args)),"")
+        self.assertEqual(evidence_prefill(SimpleNamespace(split="validation",**args)),"")
+        for override in (dict(split="test"),dict(require_smoke_pass=True),dict(prefill_evidence=True),
+                         dict(frozen="selection.json"),dict(legacy_diagnostic=True)):
+            with self.assertRaises(ValueError):
+                evidence_prefill(SimpleNamespace(**(dict(args,split="train") | override)))
+        from subprocess import run
+        import sys
+        cli=run([sys.executable,str(Path(__file__).with_name("run_v3.py")),"infer",
+                 "--manifest","missing","--splits","missing","--model-dir","missing",
+                 "--adapter","missing","--out","unused","--split","test","--arm","visible-cot"],
+                capture_output=True,text=True)
+        self.assertNotEqual(cli.returncode,0)
+        self.assertIn("train/validation diagnostic only",cli.stderr)
+        self.assertNotIn("FileNotFoundError",cli.stderr)
+        text=complete().replace("</think>","")
+        parse=lambda x,finish="eos":parse_output(x,prefilled=False,finish_reason=finish,arm="visible-cot")
+        valid=parse(text)
+        self.assertTrue(valid["protocol_ok"])
+        self.assertFalse(valid["think_ok"])
+        self.assertEqual(valid["answer"],"PA")
+        self.assertFalse(parse("<think></think>"+text)["protocol_ok"])
+        self.assertFalse(parse(text+"杂项")["answer_ok"])
+        self.assertFalse(parse(text,"max_new_tokens")["answer_ok"])
+        self.assertFalse(parse(text.replace("<differential_reasoning>",""))["protocol_ok"])
+
     def dataset(self, out, rows):
         m = out / "manifest.csv"
         s = out / "splits.json"
@@ -489,10 +519,11 @@ class TinyQwenTests(unittest.TestCase):
             called=[]
             def forced(m,proc,packed,**kw):
                 self.assertFalse(kw["evidence_stop"])
-                self.assertTrue(all(x[1] for x in packed))
+                self.assertTrue(all(x[1] == (kw["arm"] != "visible-cot") for x in packed))
                 width=max(x[0]["input_ids"].numel() for x in packed)
                 injected=kw.get("provided_prefix","")
-                planned=p.tokenizer.encode(full_text.removeprefix(injected) if injected else full_text,
+                target=full_text.replace("</think>","") if kw["arm"]=="visible-cot" else full_text
+                planned=p.tokenizer.encode(target.removeprefix(injected) if injected else target,
                                             add_special_tokens=False)+[eos_marker(p.tokenizer)]
                 class Force(LogitsProcessor):
                     def __call__(self, ids, scores):
@@ -538,6 +569,21 @@ class TinyQwenTests(unittest.TestCase):
             self.assertNotIn("<evidence>",repaired["raw_generation"])
             self.assertEqual(repaired["generated_tokens"],len(repaired["generated_token_ids"]))
             self.assertLessEqual(repaired["generated_tokens"],4096)
+            visible_run={**run,"diagnostic":True,"config":dict(run["config"],arm="visible-cot")}
+            visible_prefix,native_open=prepare_prompt(p,input_row(r),prompt_text(INFERENCE_PROMPT),4096,arm="visible-cot")
+            self.assertFalse(native_open)
+            self.assertTrue(torch.equal(visible_prefix["image_grid_thw"],before["image_grid_thw"]))
+            called.clear()
+            with patch("run_v3.load_gpu",return_value=(p,reloaded)),patch("runtime_v3.generate_batch",side_effect=forced):
+                visible=generation_loop(root/"visible",[(input_row(r),"visible-cot")],visible_run,None,None,
+                                        prompt_text(INFERENCE_PROMPT),blocked={})[0]
+            self.assertEqual(called,[1])
+            self.assertTrue(visible["parsed"]["protocol_ok"])
+            self.assertFalse(visible["prefilled"])
+            self.assertNotIn("<think>",visible["raw_generation"])
+            self.assertNotIn("</think>",visible["raw_generation"])
+            self.assertNotIn("provided_prefix",visible)
+            self.assertEqual(visible["stage_token_lengths_approx"]["thinking"],0)
 
 
 if __name__ == "__main__":

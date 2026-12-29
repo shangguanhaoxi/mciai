@@ -118,6 +118,14 @@ def messages(row, prompt, images, arm="formal"):
     note = row["outpatient_text"]
     if arm == "formal":
         text = prompt.replace(PLACEHOLDER, note, 1)
+    elif arm == "visible-cot":
+        native_start = "在本次原生思考区内依次完成两个阶段。思考区的第一个非空内容必须为 <evidence>，不要先写开场白、诊断倾向或病例分析。不要重复打开思考区。"
+        native_end = "完成第二阶段后结束原生思考区。思考区外只输出一个 <answer> 区块，其中只填唯一的大写亚型代码，并以 </answer> 结束。不要附加解释、标点或其他区块。"
+        if prompt.count(native_start) != 1 or prompt.count(native_end) != 1:
+            raise ValueError("visible-cot requires the approved canonical prompt")
+        text = prompt.replace(native_start, "请在普通回答区一次输出证据、鉴别和分类。第一个非空内容必须为 <evidence>。不要先写开场白、诊断倾向或病例分析；不输出任何思考区标签。")
+        text = text.replace(native_end, "关闭鉴别区块后，立即输出一个 <answer> 区块，其中只填唯一的大写亚型代码，并以 </answer> 结束。不要附加解释、标点或其他区块。")
+        text = text.replace(PLACEHOLDER, note, 1)
     elif arm == "direct":
         # Same case input, class definitions and answer format as formal V3,
         # without the mandatory evidence-writing task; Thinking stays on at inference.

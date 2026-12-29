@@ -309,6 +309,10 @@ def adapter_signature(a, *, allow_smoke=False, allow_legacy=False):
 
 
 def evidence_prefill(a):
+    if getattr(a,"arm",None) == "visible-cot":
+        if (a.split not in ("train","validation") or getattr(a,"frozen",None)
+                or getattr(a,"require_smoke_pass",False) or getattr(a,"legacy_diagnostic",False)):
+            raise ValueError("visible-cot is a current-adapter train/validation diagnostic only")
     if not getattr(a,"prefill_evidence",False):
         return ""
     if a.split not in ("train","validation") or a.arm!="formal" or getattr(a,"frozen",None):
@@ -333,7 +337,8 @@ def config(a, *, allow_smoke=False, arm="formal", diagnostic=False):
                 decoding=dict(do_sample=False) if diagnostic or a.greedy else SAMPLE,
                 presence_penalty=a.presence_penalty, loop=loop_config({}),
                 input_pairing="native image pair, no gland_code or offline references",
-                formal_protocol=FORMAL_PROTOCOL,
+                formal_protocol="single_visible_evidence_reason_answer_v1" if arm=="visible-cot" else FORMAL_PROTOCOL,
+                **(dict(native_thinking=False,diagnostic_mode="visible_cot") if arm=="visible-cot" else {}),
                 inference_prompt_sha256=sha(a.prompt),
                 **(dict(provided_prefix=supplied,generated_budget_rule="new_tokens_only_excludes_provided_prefix")
                    if supplied else {}))
@@ -477,7 +482,7 @@ def infer(a, cohort, blocked):
     elif a.frozen:
         raise ValueError("a test freeze lock is only used with --split test")
     out = safe_output(a.out)
-    run = dict(split=a.split, config=cfg, case_ids=[r["case_id"] for r in cohort], diagnostic=bool(prefix),
+    run = dict(split=a.split, config=cfg, case_ids=[r["case_id"] for r in cohort], diagnostic=bool(prefix) or a.arm=="visible-cot",
                test_freeze_sha256=sha(a.frozen) if a.frozen else None)
     with locked_directory(out):
         initialize_run(out, run)
@@ -488,6 +493,8 @@ def infer(a, cohort, blocked):
         g, p = lock_outputs(out, records)
         metrics, audits = score(cohort, g, p, arm=a.arm)
         metrics.update(smoke=a.split == "train", split=a.split, arm=a.arm)
+        if a.arm=="visible-cot":
+            metrics.update(diagnostic="visible_cot", native_thinking=False, model_generated_token_cap=cfg["max_new_tokens"])
         if prefix:
             metrics.update(diagnostic="evidence_open_prefill",provided_prefix=prefix,
                            provided_prefix_token_counts=dict(Counter(r.get("provided_prefix_tokens",0) for r in g)),
@@ -506,11 +513,13 @@ def infer(a, cohort, blocked):
             r=lookup[z["case_id"]]
             t=r["raw_generation"]
             thought,closing,visible=t.partition("</think>")
+            if a.arm=="visible-cot":
+                visible=t
             loop=r.get("loop") or {}
             failure_rows.append(dict(case_id=z["case_id"],status=z["status"],stop_stage=z["stop_stage"],
                 tokens=r.get("total_generated_tokens",r["generated_tokens"]),detected_repeat_start=(loop["halt_at_token"]-loop["coverage"] if loop else ""),
                 repeat_period=loop.get("period",""),repeat_cycles=loop.get("cycles",""),
-                missing_think_close=int(not closing),answer_inside_think=int(bool(re.search(r"<answer>\s*(?:ACC|BCA|MEC|PA|WT)\s*</answer>",thought))),
+                missing_think_close="" if a.arm=="visible-cot" else int(not closing),answer_inside_think="" if a.arm=="visible-cot" else int(bool(re.search(r"<answer>\s*(?:ACC|BCA|MEC|PA|WT)\s*</answer>",thought))),
                 answer_open_count=t.count("<answer>"),answer_close_count=t.count("</answer>"),
                 extra_after_answer=int(bool(visible.partition("</answer>")[2].replace("<|im_end|>","").strip())) if "</answer>" in visible else 0,
                 eos=int(r["finish_reason"]=="eos")))
@@ -666,7 +675,7 @@ def main(argv=None):
     i = p.add_parser("infer", help="10-exam train smoke, validation, or locked test")
     generation(i)
     i.add_argument("--split", required=True, choices=("train", "validation", "test"))
-    i.add_argument("--arm", choices=("formal", "direct"), default="formal")
+    i.add_argument("--arm", choices=("formal", "direct", "visible-cot"), default="formal")
     i.add_argument("--frozen", type=Path)
     i.add_argument("--require-smoke-pass",action="store_true")
     i.add_argument("--prefill-evidence",action="store_true",help="train/validation diagnostic: provide only the evidence opener")

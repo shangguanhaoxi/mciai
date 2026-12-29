@@ -224,7 +224,7 @@ def provided_tokens(tokenizer,prefix):
 
 
 def prepare_prompt(processor, row, prompt, max_prompt, *, arm="formal", loader=image_pair, provided_prefix=""):
-    item, prefilled = native_prefix(processor, messages(row, prompt, loader(row), arm), thinking=True)
+    item, prefilled = native_prefix(processor, messages(row, prompt, loader(row), arm), thinking=arm != "visible-cot")
     extra=provided_tokens(processor.tokenizer,provided_prefix)
     if extra:
         if arm!="formal" or not prefilled:
