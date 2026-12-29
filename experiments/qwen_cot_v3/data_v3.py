@@ -39,8 +39,8 @@ PHYSICAL = {"palpation_margin", "mobility", "texture", "tenderness"}
 # "other" as automatic SFT supervision.
 WEAK_FIELDS = {"bmode": {"shape", "lobulation", "us_margin", "echo", "homogeneity", "posterior"},
                "cdfi": {"flow_presence", "abundance", "distribution", "pattern"}}
-STAGES = ("structure", "visual", "clinical", "aux_answer", "reason", "formal_answer")
-WEIGHTS = (0.20, 1.0, 0.5, 1.0, 0.5, 1.0)
+STAGES = ("structure", "visual", "clinical", "formal_answer", "reason")
+WEIGHTS = (0.20, 1.0, 0.5, 1.0, 0.5)
 
 
 def stable(obj):
@@ -126,13 +126,6 @@ def messages(row, prompt, images, arm="formal"):
                 "候选亚型为 ACC（腺样囊性癌）、BCA（基底细胞腺瘤）、MEC（黏液表皮样癌）、"
                 "PA（多形性腺瘤）、WT（沃辛瘤，又称腺淋巴瘤）。\n\n"
                 "门诊初诊原文\n<outpatient_text>\n" + note + "\n</outpatient_text>")
-    elif arm == "label":
-        # Separate label-only supervision; no fake or empty Thinking transcript.
-        text = ("依据图1灰阶超声、图2彩色多普勒超声和初诊原文选择一个亚型。"
-                "只输出唯一的大写代码，不输出解释。"
-                "候选亚型为 ACC（腺样囊性癌）、BCA（基底细胞腺瘤）、MEC（黏液表皮样癌）、"
-                "PA（多形性腺瘤）、WT（沃辛瘤，又称腺淋巴瘤）。\n"
-                "<outpatient_text>\n" + note + "\n</outpatient_text>")
     else:
         raise ValueError("unknown prompt arm")
     return [{"role": "user", "content": [*content, {"type": "text", "text": text}]}]
@@ -208,9 +201,6 @@ def target_layout(row, refs, kind, rationale=None, *, supervise_reasoning=False,
         groups.extend([group] * len(s))
         if name is not None:
             spans[name] = (start, len(groups))
-    if kind == "label":
-        emit(row["subtype"], 3, "aux_answer")
-        return "".join(pieces), groups, False, spans
     if kind != "evidence":
         raise ValueError("unknown training view")
     def obj(group):
@@ -247,7 +237,7 @@ def target_layout(row, refs, kind, rationale=None, *, supervise_reasoning=False,
         emit("</think>", 0, "think_close")
         emit("\n")
         emit("<answer>", 0, "answer_open")
-        emit(row["subtype"], 3 if legacy else 5, "formal_answer")
+        emit(row["subtype"], 3, "formal_answer")
         emit("</answer>", 0, "answer_close")
     return "".join(pieces), groups, rationale is not None, spans
 
