@@ -111,14 +111,14 @@ def candidate(path):
     p=read_json(f)
     if p.get("kind")!="fresh_qwen_cot_v3_sft" or p.get("smoke") is not False:
         raise ValueError("not a full fresh V3 LoRA")
-    if p.get("version") != VERSION or p.get("training_mode") != "formal" or p.get("formal_coverage",{}).get("formal_answer_exams",0)<=0:
+    if p.get("version") != VERSION or p.get("training_views_per_exam") != 1 or p.get("training_mode") != "formal" or p.get("formal_coverage",{}).get("formal_answer_exams",0)<=0:
         raise ValueError("only repaired formal SFT adapters with reviewed formal answer supervision may be selected")
     h=p.get("hyperparameters",{})
     n,e,m,a=p.get("actual_train_exams"),p.get("epoch"),h.get("microbatch"),h.get("grad_accum")
     step=p.get("optimizer_steps_total")
     if step is None and all(type(i) is int and i>0 for i in (n,e,m,a)):
-        # Legacy V3 runner: two supervised views per exam, no dropped final windows.
-        step=e*(((2*n+m-1)//m+a-1)//a)
+        # A single formal/prefix view per exam, no dropped final windows.
+        step=e*(((n+m-1)//m+a-1)//a)
     return dict(adapter={x.name:sha(x) for x in (f,path/"adapter_config.json",path/"adapter_model.safetensors")},
                 step=step,epoch=e,base=p["base"],data=p["data"],
                 supervision=p.get("supervised_token_audit"),train_code=p.get("code"))
