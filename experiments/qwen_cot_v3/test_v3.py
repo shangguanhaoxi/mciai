@@ -73,6 +73,27 @@ class ContractTests(unittest.TestCase):
         self.assertEqual(roles_for_offsets(chars,offsets),[1,-1,-1,0,3])
         self.assertEqual(roles_for_offsets(chars,offsets,legacy=True),[-1,-1,-1,0,3])
 
+    def test_evidence_prefill_cannot_enter_test_or_formal_smoke_gate(self):
+        from types import SimpleNamespace
+        from run_v3 import evidence_prefill
+        flags=dict(prefill_evidence=True,arm="formal",frozen=None,require_smoke_pass=False)
+        self.assertEqual(evidence_prefill(SimpleNamespace(split="train",**flags)),"<evidence>")
+        self.assertEqual(evidence_prefill(SimpleNamespace(split="validation",**flags)),"<evidence>")
+        with self.assertRaisesRegex(ValueError,"diagnostic only"):
+            evidence_prefill(SimpleNamespace(split="test",**flags))
+        for extra in ({"arm":"direct"},{"frozen":"file"},{"require_smoke_pass":True}):
+            with self.assertRaises(ValueError):
+                evidence_prefill(SimpleNamespace(**dict(flags,split="train",**extra)))
+        from subprocess import run
+        import sys
+        p=run([sys.executable,str(Path(__file__).with_name("run_v3.py")),"infer",
+               "--manifest","not-a-real-manifest","--splits","unavailable","--model-dir","unused",
+               "--adapter","unused","--out","unused","--split","test","--prefill-evidence"],
+              capture_output=True,text=True)
+        self.assertNotEqual(p.returncode,0)
+        self.assertIn("diagnostic only",p.stderr)
+        self.assertNotIn("FileNotFoundError",p.stderr)
+
     def test_revised_adapter_and_legacy_diagnostic_guard(self):
         from types import SimpleNamespace
         from unittest.mock import patch
@@ -470,7 +491,9 @@ class TinyQwenTests(unittest.TestCase):
                 self.assertFalse(kw["evidence_stop"])
                 self.assertTrue(all(x[1] for x in packed))
                 width=max(x[0]["input_ids"].numel() for x in packed)
-                planned=p.tokenizer.encode(full_text,add_special_tokens=False)+[eos_marker(p.tokenizer)]
+                injected=kw.get("provided_prefix","")
+                planned=p.tokenizer.encode(full_text.removeprefix(injected) if injected else full_text,
+                                            add_special_tokens=False)+[eos_marker(p.tokenizer)]
                 class Force(LogitsProcessor):
                     def __call__(self, ids, scores):
                         scores.fill_(-torch.inf)
@@ -495,6 +518,26 @@ class TinyQwenTests(unittest.TestCase):
             self.assertEqual(live["state"],"decoded")
             self.assertEqual(live["decode_steps"],result["generated_tokens"])
             self.assertNotIn("case_id",live)
+            # Same actual entry, sampler, cap, case and seed. Only operational
+            # input delta is the supplied literal evidence opening marker.
+            from runtime_v3 import provided_tokens
+            before, _=prepare_prompt(p,input_row(r),prompt_text(INFERENCE_PROMPT),4096)
+            after, _=prepare_prompt(p,input_row(r),prompt_text(INFERENCE_PROMPT),4096,provided_prefix="<evidence>")
+            supplied=provided_tokens(p.tokenizer,"<evidence>")
+            self.assertEqual(after["input_ids"].tolist(),before["input_ids"].tolist()+supplied)
+            self.assertTrue(torch.equal(after["image_grid_thw"],before["image_grid_thw"]))
+            d_run={**run,"diagnostic":True,"config":dict(run["config"],provided_prefix="<evidence>")}
+            called.clear()
+            with patch("run_v3.load_gpu",return_value=(p,reloaded)),patch("runtime_v3.generate_batch",side_effect=forced):
+                repaired=generation_loop(root/"prefill",[(input_row(r),"formal")],d_run,None,None,
+                                           prompt_text(INFERENCE_PROMPT),blocked={})[0]
+            self.assertEqual(called,[1]); self.assertTrue(repaired["parsed"]["protocol_ok"])
+            self.assertTrue(repaired["parsed"]["evidence_open_supplied"])
+            self.assertEqual(repaired["provided_prefix"],"<evidence>")
+            self.assertEqual(repaired["provided_prefix_token_ids"],supplied)
+            self.assertNotIn("<evidence>",repaired["raw_generation"])
+            self.assertEqual(repaired["generated_tokens"],len(repaired["generated_token_ids"]))
+            self.assertLessEqual(repaired["generated_tokens"],4096)
 
 
 if __name__ == "__main__":

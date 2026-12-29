@@ -15,7 +15,7 @@ from collections import Counter
 from functools import partial
 from pathlib import Path
 
-from data_v3 import (COUNTS, HERE, LABELS, PROMPT, LEGACY_NO_THINK_PROMPT, STAGES, WEIGHTS, balanced_smoke,
+from data_v3 import (COUNTS, HERE, LABELS, PROMPT, LEGACY_NO_THINK_PROMPT, EVIDENCE_PREFILL, STAGES, WEIGHTS, balanced_smoke,
                      clinical_reference, evidence_coverage, input_risks, input_row,
                      load_cohorts, prompt_text, read_review, sha)
 from evaluate_v3 import diagnostic_edits, diagnostic_summary, score
@@ -308,7 +308,18 @@ def adapter_signature(a, *, allow_smoke=False, allow_legacy=False):
     return {p.name: sha(p) for p in (cfg, a.adapter / "adapter_model.safetensors", a.adapter / "adapter_config.json")}
 
 
+def evidence_prefill(a):
+    if not getattr(a,"prefill_evidence",False):
+        return ""
+    if a.split not in ("train","validation") or a.arm!="formal" or getattr(a,"frozen",None):
+        raise ValueError("--prefill-evidence is a train/validation formal-arm diagnostic only")
+    if getattr(a,"require_smoke_pass",False):
+        raise ValueError("An evidence-prefill diagnostic cannot satisfy the formal smoke gate")
+    return EVIDENCE_PREFILL
+
+
 def config(a, *, allow_smoke=False, arm="formal", diagnostic=False):
+    supplied=evidence_prefill(a)
     if getattr(a,"legacy_diagnostic",False) and a.split=="test":
         raise ValueError("legacy diagnostics cannot access test")
     if not math.isfinite(a.presence_penalty) or a.presence_penalty < 0:
@@ -323,7 +334,9 @@ def config(a, *, allow_smoke=False, arm="formal", diagnostic=False):
                 presence_penalty=a.presence_penalty, loop=loop_config({}),
                 input_pairing="native image pair, no gland_code or offline references",
                 formal_protocol=FORMAL_PROTOCOL,
-                inference_prompt_sha256=sha(a.prompt))
+                inference_prompt_sha256=sha(a.prompt),
+                **(dict(provided_prefix=supplied,generated_budget_rule="new_tokens_only_excludes_provided_prefix")
+                   if supplied else {}))
 
 
 def initialize_run(out, run):
@@ -348,6 +361,7 @@ def generation_loop(out, entries, run, model_dir, adapter, prompt, *, blocked, d
     from transformers import set_seed
     from runtime_v3 import generate_batch, prepare_prompt
     cfg = run["config"]
+    supplied=cfg.get("provided_prefix","")
     raw = []
     p = model = None
     step = cfg["batch_size"]
@@ -373,7 +387,7 @@ def generation_loop(out, entries, run, model_dir, adapter, prompt, *, blocked, d
                     p, model = load_gpu(model_dir, adapter=adapter)
                     model.eval()
                 try:
-                    item = prepare_prompt(p, row, prompt, cfg["max_prompt"], arm=cfg["arm"])
+                    item = prepare_prompt(p, row, prompt, cfg["max_prompt"], arm=cfg["arm"],provided_prefix=supplied)
                 except (OSError, ValueError) as exc:
                     if str(exc).startswith("native image+text prompt"):
                         base.update(invalid_input("prompt_limit", cfg["arm"]))
@@ -394,7 +408,7 @@ def generation_loop(out, entries, run, model_dir, adapter, prompt, *, blocked, d
                 generated = generate_batch(model, p, packed, arm=cfg["arm"], cap=cfg["max_new_tokens"],
                                            penalty=cfg["presence_penalty"], loop_cfg=cfg["loop"],
                                            greedy=not cfg["decoding"]["do_sample"], evidence_stop=diagnostic,
-                                           progress=live_decode)
+                                           progress=live_decode,provided_prefix=supplied)
                 for i, g in zip(valid, generated, strict=True):
                     saved[i].update(g)
             atomic(path, saved)
@@ -428,7 +442,7 @@ def freeze(a):
     r = read_json(validation / "run.json")
     lock = read_json(validation / "generation_lock.json")
     m = read_json(validation / "metrics.json")
-    if r["split"] != "validation" or r.get("diagnostic") or r["config"]["version"] != VERSION or r["config"].get("formal_protocol")!=FORMAL_PROTOCOL or (
+    if r["split"] != "validation" or r.get("diagnostic") or r["config"].get("provided_prefix") or r["config"]["version"] != VERSION or r["config"].get("formal_protocol")!=FORMAL_PROTOCOL or (
         len(r["case_ids"]) != COUNTS["validation"][0] or
         lock["records"] != COUNTS["validation"][0] or m["exams"] != COUNTS["validation"][0]
     ) or lock["generation_digest"] != digest(readl(validation / "generations.jsonl")) or (
@@ -449,6 +463,7 @@ def freeze(a):
 
 
 def infer(a, cohort, blocked):
+    prefix=evidence_prefill(a)
     if a.require_smoke_pass and (a.split!="train" or a.arm!="formal"):
         raise ValueError("--require-smoke-pass is only for formal train smoke")
     if a.split == "train":
@@ -462,7 +477,7 @@ def infer(a, cohort, blocked):
     elif a.frozen:
         raise ValueError("a test freeze lock is only used with --split test")
     out = safe_output(a.out)
-    run = dict(split=a.split, config=cfg, case_ids=[r["case_id"] for r in cohort], diagnostic=False,
+    run = dict(split=a.split, config=cfg, case_ids=[r["case_id"] for r in cohort], diagnostic=bool(prefix),
                test_freeze_sha256=sha(a.frozen) if a.frozen else None)
     with locked_directory(out):
         initialize_run(out, run)
@@ -473,6 +488,11 @@ def infer(a, cohort, blocked):
         g, p = lock_outputs(out, records)
         metrics, audits = score(cohort, g, p, arm=a.arm)
         metrics.update(smoke=a.split == "train", split=a.split, arm=a.arm)
+        if prefix:
+            metrics.update(diagnostic="evidence_open_prefill",provided_prefix=prefix,
+                           provided_prefix_token_counts=dict(Counter(r.get("provided_prefix_tokens",0) for r in g)),
+                           model_generated_token_cap=cfg["max_new_tokens"],
+                           evidence_opener_model_generated=False)
         atomic(out / "audit.jsonl", audits, ndjson=True)
         atomic(out / "metrics.json", metrics)
         failed = [r for r in p if not r["protocol_ok"]]
@@ -500,7 +520,7 @@ def infer(a, cohort, blocked):
             w=csv.DictWriter(f,fieldnames=columns); w.writeheader(); w.writerows(failure_rows)
         print(json.dumps({"split": a.split, "exams": metrics["exams"], "generation": metrics["generation"],
                           "accuracy": metrics["classification"]["accuracy"]}, ensure_ascii=False), flush=True)
-        if a.split=="train" and a.arm=="formal":
+        if a.split=="train" and a.arm=="formal" and not prefix:
             counts=metrics["generation"]
             n=metrics["exams"]
             gate=dict(exams=n,legal_answers=counts.get("answer_ok",0),protocols=counts.get("protocol_ok",0),
@@ -649,6 +669,7 @@ def main(argv=None):
     i.add_argument("--arm", choices=("formal", "direct"), default="formal")
     i.add_argument("--frozen", type=Path)
     i.add_argument("--require-smoke-pass",action="store_true")
+    i.add_argument("--prefill-evidence",action="store_true",help="train/validation diagnostic: provide only the evidence opener")
     d = p.add_parser("source-diagnostic", help="paired S0-S3, greedy with evidence stop")
     generation(d)
     d.add_argument("--split", choices=("train", "validation"), default="train")
@@ -662,6 +683,8 @@ def main(argv=None):
         return freeze(a)
     if hasattr(a, "seed") and not (0 <= a.seed < 2**32):
         cli.error("--seed must be a nonnegative 32-bit integer")
+    if a.cmd=="infer":
+        evidence_prefill(a)  # fail forbidden test/selection mode before touching input files
     data = load_cohorts(a.manifest, a.splits)
     selected = data[a.split] if a.cmd in ("infer", "source-diagnostic") else data["train"]
     blocked = exclusions(a, [r for rows in data.values() for r in rows])

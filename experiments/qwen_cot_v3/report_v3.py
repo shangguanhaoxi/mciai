@@ -40,7 +40,7 @@ def match(a,b,ignored=()):
 def cache(path,cohorts,inputs,partial=False):
     run=read_json(path/"run.json")
     split,cfg=run["split"],run["config"]
-    if run.get("diagnostic") or split not in cohorts or cfg["arm"] not in {"formal","direct"}:
+    if run.get("diagnostic") or cfg.get("provided_prefix") or split not in cohorts or cfg["arm"] not in {"formal","direct"}:
         raise ValueError("expected a V3 generation run, not a diagnostic")
     if any(cfg["data"].get(k)!=v for k,v in inputs.items()):
         raise ValueError("input manifest or split SHA does not match")

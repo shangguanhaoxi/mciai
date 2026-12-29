@@ -18,6 +18,7 @@ from generation import normalized_json
 PROMPT = HERE / "MCIAI_V3_native_infer_zh.txt"
 LEGACY_NO_THINK_PROMPT = HERE / "MCIAI_V3_prompt_zh.txt"
 PLACEHOLDER = "{{OUTPATIENT_TEXT}}"
+EVIDENCE_PREFILL = "<evidence>"
 INPUT_KEYS = {"case_id", "outpatient_text", "image_path", "volume_path"}
 INPUT_TAGS = re.compile(r"<\|[^>\r\n]{1,64}\|>|</?(?:think|evidence|visual|clinical|differential_reasoning|answer|outpatient_text)\b[^>]*>", re.I)
 PERSONAL = re.compile(r"(?:姓名|身份证(?:号)?|电话号码|手机号码?|住院号|门诊号|病案号)\s*[：:]\s*\S")

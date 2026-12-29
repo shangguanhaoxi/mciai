@@ -8,7 +8,7 @@ import torch
 from torch.nn import functional as F
 from torch.utils.data import Dataset
 
-from data_v3 import STAGES, WEIGHTS, input_row, messages, target_layout, training_refs
+from data_v3 import EVIDENCE_PREFILL, STAGES, WEIGHTS, input_row, messages, target_layout, training_refs
 from generation import SAMPLE, TokenMonitor, presence_scores
 from model_data import SEQ, collate, image_pair, preprocess
 from parse_v3 import parse_output, segment_lengths, unique_block
@@ -214,18 +214,41 @@ def supervised_loss(model, batch, *, with_views=False):
     return loss, stats
 
 
-def prepare_prompt(processor, row, prompt, max_prompt, *, arm="formal", loader=image_pair):
+def provided_tokens(tokenizer,prefix):
+    if prefix not in ("",EVIDENCE_PREFILL):
+        raise ValueError("only the fixed evidence opener may be supplied")
+    ids=tokenizer.encode(prefix,add_special_tokens=False) if prefix else []
+    if prefix and (not ids or text_decode(tokenizer,ids)!=prefix or eos_marker(tokenizer) in ids):
+        raise ValueError("evidence opener does not exactly roundtrip as a continuation")
+    return ids
+
+
+def prepare_prompt(processor, row, prompt, max_prompt, *, arm="formal", loader=image_pair, provided_prefix=""):
     item, prefilled = native_prefix(processor, messages(row, prompt, loader(row), arm), thinking=True)
+    extra=provided_tokens(processor.tokenizer,provided_prefix)
+    if extra:
+        if arm!="formal" or not prefilled:
+            raise ValueError("evidence prefill requires native formal Thinking")
+        # Append exactly the supplied continuation to the verified native
+        # assistant prefix; do not retokenize existing prompt/vision IDs.
+        for key in item.keys() & SEQ:
+            vals=extra if key=="input_ids" else [1 if key=="attention_mask" else 0]*len(extra)
+            item[key]=torch.cat((item[key],item[key].new_tensor(vals)))
     if item["input_ids"].numel() > max_prompt:
         raise ValueError("native image+text prompt exceeds max_prompt; no truncation")
     return item, prefilled
 
 
 def generate_batch(model, processor, packed, *, arm, cap, penalty, loop_cfg, greedy=False,
-                   evidence_stop=False, test_logits_processor=None, progress=None):
+                   evidence_stop=False, test_logits_processor=None, progress=None, provided_prefix=""):
     """Call generate exactly once; stop repetition/evidence at row granularity."""
     from transformers import GenerationConfig, LogitsProcessor, LogitsProcessorList, StoppingCriteria, StoppingCriteriaList
     p = processor.tokenizer
+    injected=provided_tokens(p,provided_prefix)
+    if injected and (arm!="formal" or evidence_stop or any(
+            not native or item["input_ids"][-len(injected):].tolist()!=injected
+            for item,native in packed)):
+        raise ValueError("explicit prefill does not match the packed native input")
     eos = model.generation_config.eos_token_id
     eos = sorted(set(([eos] if isinstance(eos, int) else list(eos or [])) + [eos_marker(p)]))
     pad = p.pad_token_id
@@ -318,12 +341,20 @@ def generate_batch(model, processor, packed, *, arm, cap, penalty, loop_cfg, gre
         suffix = text_decode(p, effective)
         raw = text_decode(p, observed)
         prefilled = packed[i][1]
-        parsed = parse_output(suffix, prefilled=prefilled, finish_reason=finish, arm=arm)
+        continuation=provided_prefix+suffix
+        parsed = parse_output(continuation, prefilled=prefilled, finish_reason=finish, arm=arm)
+        lengths=segment_lengths(p,continuation,prefilled,arm)
+        if injected:
+            parsed["evidence_open_supplied"]=True
+            for k in ("thinking","evidence"):
+                lengths[k]=max(0,lengths[k]-len(injected))
         result.append(dict(parsed=parsed, raw_generation=raw, generated_token_ids=observed,
                            generated_tokens=len(observed), finish_reason=finish, prefilled=prefilled,
                            eos_token_ids=eos, pad_token_id=pad, loop=hit, batch_seconds=seconds,
                            peak_allocated_mib=peak, device_name=device_name,
-                           stage_token_lengths_approx=segment_lengths(p, suffix, prefilled, arm)))
+                           stage_token_lengths_approx=lengths,
+                           **(dict(provided_prefix=provided_prefix,provided_prefix_token_ids=injected,
+                                   provided_prefix_tokens=len(injected)) if injected else {})))
     return result
 
 

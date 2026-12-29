@@ -107,6 +107,14 @@ Full 9B efficacy must still be established on held-out validation data.
 Optional diagnostics, separate from formal end-to-end scores:
 
 
+- infer --prefill-evidence is an opt-in train/validation diagnostic. It appends
+  only the literal <evidence> opener after the native prefix, with no evidence
+  contents, and still calls generate once. Use a new output directory and the
+  same sampling and max-new-tokens for comparison. The supplied opener and its
+  IDs are separate from the raw generation and never count toward the
+  generated-token budget. The parser uses it as context; it is not attributed
+  to the model. This run cannot pass the formal smoke gate, freeze, enter
+  selection or run on test.
 - source-diagnostic --split train is for development and --split validation
   evaluates the selected full adapter. It runs greedy S0 original, S1
   palpation phrase deletion, S2 matched unrelated text deletion when available,
