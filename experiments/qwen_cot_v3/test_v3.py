@@ -13,7 +13,7 @@ from data_v3 import (FIELDS, clinical_reference, input_risks, input_row, load_co
                      prompt_text, stable, target, training_refs, read_review)
 from evaluate_v3 import classification, diagnostic_edits, diagnostic_summary, shape_distortion
 from parse_v3 import parse_output
-from run_v3 import freeze, lock_outputs, atomic, VERSION, gate_training, supervision_audit
+from run_v3 import freeze, lock_outputs, atomic, VERSION, FORMAL_PROTOCOL, INFERENCE_PROMPT, gate_training, supervision_audit
 
 
 def row(cid="100", pid="P1", subtype="PA"):
@@ -72,6 +72,27 @@ class ContractTests(unittest.TestCase):
         chars=[0,1,0,-1,1,2,0,0,3]
         self.assertEqual(roles_for_offsets(chars,offsets),[1,-1,-1,0,3])
         self.assertEqual(roles_for_offsets(chars,offsets,legacy=True),[-1,-1,-1,0,3])
+
+    def test_before_single_call_training_adapter_remains_compatible(self):
+        from types import SimpleNamespace
+        from unittest.mock import patch
+        from run_v3 import adapter_signature, initialize_run, KIND
+        from data_v3 import PROMPT, sha
+        with TemporaryDirectory() as d:
+            root=Path(d)
+            meta=dict(version=VERSION,kind=KIND,base={"fixture":True},data={"fold":0},
+                      prompt_sha256=sha(PROMPT),smoke=True,training_mode="formal",
+                      training_views_per_exam=1,code={"commit":"a60bf69"})
+            atomic(root/"v3_training_identity.json",meta)
+            (root/"adapter_config.json").write_text("{}")
+            (root/"adapter_model.safetensors").write_bytes(b"fixture")
+            args=SimpleNamespace(adapter=root,model_dir=root,prompt=PROMPT,split="train")
+            with patch("run_v3.base_signature",return_value=meta["base"]),patch("run_v3.data_identity",return_value=meta["data"]):
+                self.assertIn("v3_training_identity.json",adapter_signature(args,allow_smoke=True))
+            out=root/"run";out.mkdir()
+            atomic(out/"run.json",{"config":{"formal_protocol":"generate_evidence_then_native_thinking_with_frozen_evidence"}})
+            with self.assertRaisesRegex(ValueError,"new output directory"):
+                initialize_run(out,{"config":{"formal_protocol":FORMAL_PROTOCOL}})
 
     def test_formal_coverage_does_not_depend_on_reviewed_reasoning(self):
         coverage=gate_training([row()],{})
@@ -239,7 +260,7 @@ class ContractTests(unittest.TestCase):
     def test_freeze_refuses_unlocked_or_modified_results(self):
         with TemporaryDirectory() as t:
             p = Path(t)
-            cfg = {"version": VERSION,"arm":"formal","diagnostic_adapter":False}
+            cfg = {"version": VERSION,"arm":"formal","diagnostic_adapter":False,"formal_protocol":FORMAL_PROTOCOL}
             ids = [str(i) for i in range(79)]
             atomic(p/"run.json", {"split":"validation", "config":cfg, "case_ids":ids})
             recs = [{"case_id": cid, "split":"validation", "condition":"formal", "parsed":{"protocol_ok":True,"answer_ok":True}} for cid in ids]
@@ -423,44 +444,40 @@ class TinyQwenTests(unittest.TestCase):
                 lp = score_messages(reloaded, p, scorer_message(r["outpatient_text"], images, synthetic_visual, cond),
                                     4096, sequences(p.tokenizer))
                 self.assertAlmostEqual(sum(np.exp(v) for v in lp.values()), 1.0, places=6)
-            # Actual formal orchestration, with real generate and synthetic
-            # forced continuations; this is not a learned-accuracy test.
+            # Actual formal orchestration: one real tiny-Qwen generate call.
             from unittest.mock import patch
             from run_v3 import generation_loop
             full_text=complete()
-            evidence=full_text.split("</evidence>",1)[0].strip()+"</evidence>"
-            reasoning=full_text.split("</evidence>",1)[1]
             called=[]
             def forced(m,proc,packed,**kw):
-                first=kw.get("evidence_stop",False)
-                if first:
-                    self.assertFalse(any(x[1] for x in packed))
-                else:
-                    self.assertTrue(all(x[1] for x in packed))
-                    self.assertEqual(kw["frozen"],[evidence])
+                self.assertFalse(kw["evidence_stop"])
+                self.assertTrue(all(x[1] for x in packed))
                 width=max(x[0]["input_ids"].numel() for x in packed)
-                planned=p.tokenizer.encode(evidence if first else reasoning,
-                                             add_special_tokens=False)+[eos_marker(p.tokenizer)]
+                planned=p.tokenizer.encode(full_text,add_special_tokens=False)+[eos_marker(p.tokenizer)]
                 class Force(LogitsProcessor):
                     def __call__(self, ids, scores):
                         scores.fill_(-torch.inf)
                         at=ids.shape[1]-width
                         scores[:,planned[min(at,len(planned)-1)]]=0
                         return scores
-                called.append(first)
+                called.append(1)
                 return generate_batch(m,proc,packed,**kw,test_logits_processor=Force())
             run={"split":"train","config":dict(arm="formal",batch_size=1,max_prompt=4096,
-                    max_new_tokens=4096,max_evidence_tokens=1024,presence_penalty=1.5,
+                    max_new_tokens=4096,presence_penalty=1.5,
                     seed=42,loop={},decoding={"do_sample":False})}
             with patch("run_v3.load_gpu",return_value=(p,reloaded)),patch("runtime_v3.generate_batch",side_effect=forced):
-                result=generation_loop(root/"run",[(input_row(r),"formal")],run,None,None,text,blocked={})[0]
-            self.assertEqual(called,[True,False])
-            self.assertTrue((root/"run"/"frozen_evidence_batches"/"0001.json").is_file())
+                result=generation_loop(root/"run",[(input_row(r),"formal")],run,None,None,
+                                       prompt_text(INFERENCE_PROMPT),blocked={})[0]
+            self.assertEqual(called,[1])
             self.assertEqual(result["finish_reason"],"eos")
             self.assertTrue(result["parsed"]["protocol_ok"])
-            self.assertNotIn("<evidence>",result["raw_generation"])
-            self.assertIn("<evidence>",result["evidence_stage"]["raw_generation"])
-            self.assertLessEqual(result["total_generated_tokens"],4096)
+            self.assertTrue(all(s in result["raw_generation"] for s in ("<evidence>","<differential_reasoning>","</think>","<answer>")))
+            self.assertEqual(result["generated_tokens"],len(result["generated_token_ids"]))
+            self.assertLessEqual(result["generated_tokens"],4096)
+            live=json.loads((root/"run"/"decode_progress.json").read_text())
+            self.assertEqual(live["state"],"decoded")
+            self.assertEqual(live["decode_steps"],result["generated_tokens"])
+            self.assertNotIn("case_id",live)
 
 
 if __name__ == "__main__":

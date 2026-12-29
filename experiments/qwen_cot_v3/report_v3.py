@@ -12,7 +12,7 @@ from data_v3 import COUNTS, LABELS, load_cohorts, sha
 from evaluate_v3 import classification, patient_ci, percentile, rate, score
 from evidence_report_v3 import blind_exports, collect, image_review, normalize, state
 from parse_v3 import parse_output
-from run_v3 import VERSION, atomic, digest, read_json, readl, safe_output
+from run_v3 import VERSION, FORMAL_PROTOCOL, atomic, digest, read_json, readl, safe_output
 
 RULE = ["macro_f1","strict_success_rate","accuracy","earlier_optimizer_step"]
 FAIL = "FAIL"
@@ -145,7 +145,7 @@ def select(p,validation,cohorts,inputs):
     for path in validation:
         run,c,g,z,locked=cache(path,cohorts,inputs)
         now=run["config"]
-        if run["split"]!="validation" or now["arm"]!="formal" or not locked or now.get("version") != VERSION or now.get("diagnostic_adapter") is not False:
+        if run["split"]!="validation" or now["arm"]!="formal" or not locked or now.get("version") != VERSION or now.get("formal_protocol")!=FORMAL_PROTOCOL or now.get("diagnostic_adapter") is not False:
             raise ValueError("weight selection requires a complete formal validation run per candidate")
         if cfg is not None and not match(cfg,now,("adapter",)):
             raise ValueError("validation configs differ beyond weights")

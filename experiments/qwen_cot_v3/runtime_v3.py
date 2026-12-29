@@ -8,7 +8,7 @@ import torch
 from torch.nn import functional as F
 from torch.utils.data import Dataset
 
-from data_v3 import INPUT_TAGS, STAGES, WEIGHTS, input_row, messages, target_layout, training_refs
+from data_v3 import STAGES, WEIGHTS, input_row, messages, target_layout, training_refs
 from generation import SAMPLE, TokenMonitor, presence_scores
 from model_data import SEQ, collate, image_pair, preprocess
 from parse_v3 import parse_output, segment_lengths, unique_block
@@ -209,49 +209,15 @@ def supervised_loss(model, batch, *, with_views=False):
     return loss, stats
 
 
-REASON_PROMPT=(
-    "你正在完成涎腺肿瘤超声研究中的五分类任务。图1灰阶，图2彩色多普勒。"
-    "上一阶段的证据已固定；不要重写或修改证据、不要再输出证据区块。"
-    "你可以回看原图与初诊资料。发现新所见或纠正时，在推理里写明回看补充或回看修正和来源。"
-    "原生思考区只写一个 <differential_reasoning> 区块，用中文比较支持、反对及不确定。"
-    "候选为 ACC（腺样囊性癌）、BCA（基底细胞腺瘤）、MEC（黏液表皮样癌）、"
-    "PA（多形性腺瘤）、WT（沃辛瘤）。关闭原生思考后只写唯一的 <answer>类别代码</answer>。\n"
-)
-def frozen_evidence(text,finish):
-    if finish not in ("eos","evidence_stop"):
-        return None
-    stripped=text.lstrip()
-    body=unique_block(stripped,"evidence")
-    if body is None or not stripped.startswith("<evidence>"):
-        return None
-    whole=stripped[:stripped.index("</evidence>")+len("</evidence>")]
-    parsed=parse_output(whole,prefilled=True,finish_reason="evidence_stop")
-    if not parsed["evidence_structural_ok"]:
-        return None
-    if any(INPUT_TAGS.search(v) for g in parsed["evidence"].values() for v in g.values()):
-        return None
-    return whole
-
-def prepare_prompt(processor, row, prompt, max_prompt, *, arm="formal", loader=image_pair,
-                   phase="native", frozen=None):
-    image=loader(row)
-    msgs=messages(row,prompt,image,arm)
-    if phase=="evidence":
-        msgs[0]["content"][-1]["text"]+="\n本次仅执行证据整理，关闭 </evidence> 后直接结束，不要输出 <answer> 或诊断。"
-    if phase=="reason":
-        if arm!="formal" or frozen is None or frozen_evidence(frozen,"evidence_stop")!=frozen:
-            raise ValueError("reasoning requires valid frozen first-pass evidence")
-        note=row["outpatient_text"]
-        msgs[0]["content"][-1]["text"]=(REASON_PROMPT+"\n已冻结证据：\n"+frozen+
-              "\n\n门诊初诊原文\n<outpatient_text>\n"+note+"\n</outpatient_text>")
-    item,prefilled=native_prefix(processor,msgs,thinking=phase not in ("evidence","joint"))
+def prepare_prompt(processor, row, prompt, max_prompt, *, arm="formal", loader=image_pair, phase="native"):
+    item, prefilled = native_prefix(processor, messages(row, prompt, loader(row), arm), thinking=phase!="joint")
     if item["input_ids"].numel() > max_prompt:
         raise ValueError("native image+text prompt exceeds max_prompt; no truncation")
-    return item,prefilled
+    return item, prefilled
 
 
 def generate_batch(model, processor, packed, *, arm, cap, penalty, loop_cfg, greedy=False,
-                   evidence_stop=False, test_logits_processor=None, frozen=None, row_caps=None):
+                   evidence_stop=False, test_logits_processor=None, progress=None):
     """Call generate exactly once; stop repetition/evidence at row granularity."""
     from transformers import GenerationConfig, LogitsProcessor, LogitsProcessorList, StoppingCriteria, StoppingCriteriaList
     p = processor.tokenizer
@@ -264,24 +230,35 @@ def generate_batch(model, processor, packed, *, arm, cap, penalty, loop_cfg, gre
     batch = {k: v.to(device) for k, v in collate([item for item, _ in packed], pad, left=True).items()}
     width = batch["input_ids"].shape[-1]
     monitor = TokenMonitor(len(packed), width, eos, loop_cfg)
-    if row_caps is not None and (len(row_caps)!=len(packed) or min(row_caps)<1 or max(row_caps)>cap):
-        raise ValueError("invalid per-case continuation budgets")
     stopped = [None] * len(packed)
-    limited = [None] * len(packed)
     last_check = 0
+    start = report_at = perf_counter()
+    report_step = report_tokens = 0
+
+    def report(step, *, done=False):
+        nonlocal report_at, report_step, report_tokens
+        if progress is None:
+            return
+        now=perf_counter()
+        if not done and step and step-report_step<64 and now-report_at<5:
+            return
+        count=sum(len(s.tokens) for s in monitor.scanners)
+        active=sum(not end and not s.hit for end,s in zip(monitor.ended,monitor.scanners))
+        progress(dict(state='decoded' if done else 'generating', decode_steps=step,
+                      active_cases=0 if done else active, observed_output_tokens=count,
+                      tokens_per_second=round((count-report_tokens)/max(1e-9,now-report_at),2) if step else 0,
+                      elapsed_seconds=round(now-start,2)))
+        report_at,report_step,report_tokens=now,step,count
 
     class Stop(StoppingCriteria):
         def __call__(self, input_ids, scores, **kwargs):
             nonlocal last_check
             hits = monitor.scan(input_ids)
             step = input_ids.shape[-1] - width
-            if row_caps is not None and step in row_caps:
-                hits = monitor.scan(input_ids,final=True)
-                for i,budget in enumerate(row_caps):
-                    if step==budget and not monitor.ended[i] and not monitor.scanners[i].hit:
-                        limited[i]=step
-                        monitor.ended[i]=True
-            if evidence_stop and step >= last_check + 8:
+            if not evidence_stop:
+                report(step)
+                return hits
+            if step >= last_check + 8:
                 suffix = input_ids[:, width:].tolist()
                 for i, ids in enumerate(suffix):
                     if stopped[i] is None and not monitor.ended[i] and not monitor.scanners[i].hit:
@@ -290,9 +267,8 @@ def generate_batch(model, processor, packed, *, arm, cap, penalty, loop_cfg, gre
                             stopped[i] = step
                             monitor.ended[i] = True
                 last_check = step
-            if not evidence_stop and row_caps is None:
-                return hits
-            return hits | torch.tensor([a is not None or b is not None for a,b in zip(stopped,limited)],device=input_ids.device)
+            report(step)
+            return hits | torch.tensor([at is not None for at in stopped], device=input_ids.device)
 
     class Presence(LogitsProcessor):
         def __call__(self, ids, scores):
@@ -306,19 +282,20 @@ def generate_batch(model, processor, packed, *, arm, cap, penalty, loop_cfg, gre
         processors.append(test_logits_processor)
     if device.type == 'cuda':
         torch.cuda.reset_peak_memory_stats(device)
-    start = perf_counter()
+    start = report_at = perf_counter()
+    report(0)
     with torch.inference_mode():
         output = model.generate(**batch, generation_config=cfg,
                                 logits_processor=LogitsProcessorList(processors),
                                 stopping_criteria=StoppingCriteriaList([Stop()]))
     monitor.scan(output, final=True)
+    report(output.shape[-1]-width,done=True)
     seconds = perf_counter() - start
     peak = torch.cuda.max_memory_allocated(device) / (1024**2) if device.type == "cuda" else None
     device_name = torch.cuda.get_device_name(device) if device.type == "cuda" else "CPU"
     result = []
     for i, ids in enumerate(output[:, width:].tolist()):
-        real=ids[:limited[i]] if limited[i] is not None else ids
-        end = next((j for j, token in enumerate(real) if token in eos), None)
+        end = next((j for j, token in enumerate(ids) if token in eos), None)
         hit = monitor.scanners[i].hit
         if hit:
             observed = ids[:monitor.notified[i]]
@@ -331,20 +308,17 @@ def generate_batch(model, processor, packed, *, arm, cap, penalty, loop_cfg, gre
         elif end is not None:
             observed, effective, finish = ids[:end + 1], ids[:end], "eos"
         else:
-            observed = effective = real
-            finish = "max_new_tokens" if limited[i] is not None or len(ids) == cap else "unexpected_stop"
+            observed = effective = ids
+            finish = "max_new_tokens" if len(ids) == cap else "unexpected_stop"
         suffix = text_decode(p, effective)
         raw = text_decode(p, observed)
         prefilled = packed[i][1]
-        evidence=(frozen_evidence(suffix,finish) if evidence_stop and not prefilled else None)
-        logical=(frozen[i]+"\n"+suffix if frozen is not None else evidence or suffix)
-        parsed = parse_output(logical, prefilled=prefilled or evidence_stop,finish_reason=finish,arm=arm)
+        parsed = parse_output(suffix, prefilled=prefilled, finish_reason=finish, arm=arm)
         result.append(dict(parsed=parsed, raw_generation=raw, generated_token_ids=observed,
                            generated_tokens=len(observed), finish_reason=finish, prefilled=prefilled,
                            eos_token_ids=eos, pad_token_id=pad, loop=hit, batch_seconds=seconds,
                            peak_allocated_mib=peak, device_name=device_name,
-                           stage_token_lengths_approx=segment_lengths(p, logical, prefilled or evidence_stop, arm),
-                           frozen_evidence=evidence))
+                           stage_token_lengths_approx=segment_lengths(p, suffix, prefilled, arm)))
     return result
 
 

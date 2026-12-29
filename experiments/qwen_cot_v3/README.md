@@ -8,14 +8,13 @@ research implementation, not a diagnostic tool.
 
 ## Protocol and training
 
-- Formal inference runs two auditable passes. With native Thinking off, the
-  first extracts 12 visual and 9 clinical fields and freezes the valid
-  <evidence> block. The second sees the same dual images, original initial note
-  and this frozen block, uses native Thinking to generate the Chinese
-  <differential_reasoning> block, then emits exactly one valid <answer>.
-  Evidence comes from model generation, not report, label or teacher.
-  The first-stage prompt requires separate sources; this is **soft**
-  separation, not an architectural information barrier.
+- Formal inference uses **one call to generate** per batch. Native Thinking
+  receives the same original dual images and initial note; within the one
+  Thinking stream it first writes <evidence>, then <differential_reasoning>.
+  It closes Thinking and emits exactly one valid <answer>. No second
+  generation, teacher evidence, report, or pathology enters the prompt.
+  The instruction enforces **soft** visual/clinical source separation, not
+  an architectural information barrier.
 - Only Fold 0's 233 train examinations / 230 patients are eligible for SFT.
   Any screened input is quarantined by recorded reason rather than silently
   rewritten. Validation (79/76) is used for selection, and test (80/77)
@@ -32,7 +31,7 @@ research implementation, not a diagnostic tool.
   has zero supervised tokens here. Structure mean CE is added separately at
   .05. Defaults: LoRA r=32, alpha=64; 4,096 training token limit.
 - SFT teaches evidence and decision format, not the reasoning body. The
-  second inference pass uses prompted native Thinking and model-generated
+  single inference stream uses prompted native Thinking and generated
   instead of teacher evidence, so its distribution is not the SFT target
   distribution. The effect on real protocol success and accuracy must be
   checked on smoke/held-out runs.
@@ -112,7 +111,7 @@ Optional diagnostics, separate from formal end-to-end scores:
   matched non-lesion masks, and independent human blind review, are not
   automated here. Missing S2 and invalid outputs are not treated as no change.
 - infer --arm direct keeps the same input, model, decoding, class definitions
-  and answer contract but does not generate/freeze an explicit evidence pass; use a separate run
+  and answer contract but drops mandatory evidence fields in the native stream; use a separate run
   directory and the same generated-token cap. audit_v3.py paired compares
   two locked, matched runs. This is a no-required-evidence prompt control,
   not a guarantee that the model did not independently organize evidence.

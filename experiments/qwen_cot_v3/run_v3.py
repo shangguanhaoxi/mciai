@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Fresh joint evidence+answer SFT and two-pass V3 native-Thinking evaluation."""
+"""Fresh joint evidence+answer SFT and single-call V3 native-Thinking evaluation."""
 from __future__ import annotations
 
 import argparse
@@ -26,6 +26,8 @@ from run_cot_v1 import atomic, base_identity, dependencies, processor_metadata
 VERSION = "qwen_cot_v3_r1_joint_evidence_answer"
 LEGACY_VERSIONS = {"qwen_cot_v3_v1", "qwen_cot_v3_r1", "qwen_cot_v3_r1_single_view"}
 KIND = "fresh_qwen_cot_v3_sft"
+INFERENCE_PROMPT=HERE/"MCIAI_V3_native_infer_zh.txt"
+FORMAL_PROTOCOL="single_native_thinking_evidence_reason_answer_v1"
 
 
 def read_json(path):
@@ -311,8 +313,8 @@ def config(a, *, allow_smoke=False, arm="formal", diagnostic=False):
                 decoding=dict(do_sample=False) if diagnostic or a.greedy else SAMPLE,
                 presence_penalty=a.presence_penalty, loop=loop_config({}),
                 input_pairing="native image pair, no gland_code or offline references",
-                formal_protocol="generate_evidence_then_native_thinking_with_frozen_evidence",
-                max_evidence_tokens=a.max_evidence_tokens)
+                formal_protocol=FORMAL_PROTOCOL,
+                inference_prompt_sha256=sha(INFERENCE_PROMPT))
 
 
 def initialize_run(out, run):
@@ -333,14 +335,13 @@ def invalid_input(reason, arm, details=None):
 
 
 def generation_loop(out, entries, run, model_dir, adapter, prompt, *, blocked, diagnostic=False):
-    """Whole-batch immutable saves; formal runs freeze evidence before native Thinking."""
+    """Whole-batch immutable saves; deterministic restart at the same batch boundary."""
     from transformers import set_seed
     from runtime_v3 import generate_batch, prepare_prompt
     cfg = run["config"]
     raw = []
     p = model = None
     step = cfg["batch_size"]
-    formal = cfg["arm"]=="formal"
     for start in range(0, len(entries), step):
         batch = entries[start:start + step]
         path = out / "batches" / f"{start // step + 1:04d}.json"
@@ -363,8 +364,7 @@ def generation_loop(out, entries, run, model_dir, adapter, prompt, *, blocked, d
                     p, model = load_gpu(model_dir, adapter=adapter)
                     model.eval()
                 try:
-                    item = prepare_prompt(p, row, prompt, cfg["max_prompt"], arm=cfg["arm"],
-                                          phase="evidence" if formal else "native")
+                    item = prepare_prompt(p, row, prompt, cfg["max_prompt"], arm=cfg["arm"])
                 except (OSError, ValueError) as exc:
                     if str(exc).startswith("native image+text prompt"):
                         base.update(invalid_input("prompt_limit", cfg["arm"]))
@@ -377,67 +377,22 @@ def generation_loop(out, entries, run, model_dir, adapter, prompt, *, blocked, d
             if packed:
                 # The same entire batch (or no batch) is rerun after interruption.
                 set_seed((cfg["seed"] + start // step) % 2**32)
-                if formal:
-                    n=cfg["max_new_tokens"]
-                    if n<=1:
-                        raise ValueError("formal inference requires a budget of at least two tokens")
-                    e_path=out/"frozen_evidence_batches"/path.name
-                    frozen_keys=[list(keys[i]) for i in valid]
-                    if e_path.exists():
-                        evidence_checkpoint=read_json(e_path)
-                        if evidence_checkpoint["keys"]!=frozen_keys or len(evidence_checkpoint["records"])!=len(valid):
-                            raise ValueError("frozen evidence batch identity mismatch")
-                        evidence_batch=evidence_checkpoint["records"]
-                    else:
-                        evidence_batch=generate_batch(model,p,packed,arm="formal",
-                            cap=min(cfg.get("max_evidence_tokens",1024), n if diagnostic else n-1),
-                            penalty=cfg["presence_penalty"],loop_cfg=cfg["loop"],
-                            greedy=diagnostic or not cfg["decoding"]["do_sample"],evidence_stop=True)
-                        atomic(e_path,dict(keys=frozen_keys,records=evidence_batch))
-                    reason_packed,reason_frozen,reason_idx,budgets=[],[],[],[]
-                    for i,g in zip(valid,evidence_batch,strict=True):
-                        if diagnostic:
-                            saved[i].update(g)
-                            continue
-                        evidence=g["frozen_evidence"]
-                        saved[i].update(g,evidence_stage={k:v for k,v in g.items() if k!="parsed"},
-                                        reasoning_stage_attempted=False,total_generated_tokens=g["generated_tokens"])
-                        if not evidence:
-                            if g["finish_reason"] in ("evidence_stop","eos"):
-                                saved[i]["parsed"]["status"]="invalid_evidence"
-                            continue
-                        try:
-                            prompt_item=prepare_prompt(p,batch[i][0],prompt,cfg["max_prompt"],
-                                                       arm="formal",phase="reason",frozen=evidence)
-                        except ValueError as exc:
-                            if str(exc).startswith("native image+text prompt"):
-                                saved[i]["parsed"]["status"]="reason_prompt_limit"
-                                continue
-                            raise
-                        remaining=n-g["generated_tokens"]
-                        reason_packed.append(prompt_item);reason_frozen.append(evidence)
-                        reason_idx.append(i);budgets.append(remaining)
-                    if reason_packed:
-                        # Stage 2 sampling does not depend on whether stage 1 was restored from disk.
-                        set_seed((cfg["seed"]+start//step+0x5a17)%2**32)
-                        reason=generate_batch(model,p,reason_packed,arm="formal",cap=max(budgets),
-                                penalty=cfg["presence_penalty"],loop_cfg=cfg["loop"],row_caps=budgets,
-                                greedy=not cfg["decoding"]["do_sample"],frozen=reason_frozen)
-                        for i,g in zip(reason_idx,reason,strict=True):
-                            previous=saved[i]["evidence_stage"]["generated_tokens"]
-                            g.pop("frozen_evidence",None) # preserved only in the evidence-stage record
-                            saved[i].update(g,reasoning_stage_attempted=True,total_generated_tokens=previous+g["generated_tokens"])
-                else:
-                    generated = generate_batch(model,p,packed,arm=cfg["arm"],cap=cfg["max_new_tokens"],
-                                    penalty=cfg["presence_penalty"],loop_cfg=cfg["loop"],
-                                    greedy=not cfg["decoding"]["do_sample"])
-                    for i,g in zip(valid,generated,strict=True):
-                        saved[i].update(g)
+                def live_decode(update):
+                    event=dict(split=run["split"],batch=start // step + 1, completed=len(raw),
+                               total=len(entries), generating_cases=len(packed), **update)
+                    atomic(out/"decode_progress.json", event)
+                    print(json.dumps(event,ensure_ascii=False),flush=True)
+                generated = generate_batch(model, p, packed, arm=cfg["arm"], cap=cfg["max_new_tokens"],
+                                           penalty=cfg["presence_penalty"], loop_cfg=cfg["loop"],
+                                           greedy=not cfg["decoding"]["do_sample"], evidence_stop=diagnostic,
+                                           progress=live_decode)
+                for i, g in zip(valid, generated, strict=True):
+                    saved[i].update(g)
             atomic(path, saved)
         raw.extend(saved)
         progress = {"split": run["split"], "completed": len(raw), "total": len(entries),
                     "batch": start // step + 1, "finish_counts_in_batch": dict(Counter(r["finish_reason"] for r in saved)),
-                    "generated_tokens_in_batch": sum(r.get("total_generated_tokens",r["generated_tokens"]) for r in saved)}
+                    "generated_tokens_in_batch": sum(r["generated_tokens"] for r in saved)}
         atomic(out / "progress.json", progress)
         print(json.dumps(progress, ensure_ascii=False), flush=True)
     return raw
@@ -464,7 +419,7 @@ def freeze(a):
     r = read_json(validation / "run.json")
     lock = read_json(validation / "generation_lock.json")
     m = read_json(validation / "metrics.json")
-    if r["split"] != "validation" or r.get("diagnostic") or r["config"]["version"] != VERSION or (
+    if r["split"] != "validation" or r.get("diagnostic") or r["config"]["version"] != VERSION or r["config"].get("formal_protocol")!=FORMAL_PROTOCOL or (
         len(r["case_ids"]) != COUNTS["validation"][0] or
         lock["records"] != COUNTS["validation"][0] or m["exams"] != COUNTS["validation"][0]
     ) or lock["generation_digest"] != digest(readl(validation / "generations.jsonl")) or (
@@ -503,7 +458,7 @@ def infer(a, cohort, blocked):
     with locked_directory(out):
         initialize_run(out, run)
         entries = [(input_row(r), a.arm) for r in cohort]
-        records = generation_loop(out, entries, run, a.model_dir, a.adapter, prompt_text(a.prompt), blocked=blocked)
+        records = generation_loop(out, entries, run, a.model_dir, a.adapter, prompt_text(INFERENCE_PROMPT), blocked=blocked)
         # Pathology labels and clinical/report reference values are joined only
         # after the entire generation and parsed records have been locked.
         g, p = lock_outputs(out, records)
@@ -577,7 +532,7 @@ def draft_review(a, rows, blocked):
     with locked_directory(out):
         initialize_run(out,run)
         records=generation_loop(out,[(input_row(r),"formal") for r in selected],run,a.model_dir,None,
-                                prompt_text(a.prompt),blocked={})
+                                prompt_text(INFERENCE_PROMPT),blocked={})
         lock_outputs(out,records)
         # Keep even failures for audit; never label a model draft as human reviewed.
         draft=[dict(case_id=r["case_id"],reviewed=False,visual={k:v for k,v in r["parsed"]["evidence"].items() if k!="clinical"},
@@ -613,7 +568,7 @@ def source_diagnostic(a, rows, blocked):
     out = safe_output(a.out)
     with locked_directory(out):
         initialize_run(out, run)
-        recs = generation_loop(out, entries, run, a.model_dir, a.adapter, prompt_text(a.prompt),
+        recs = generation_loop(out, entries, run, a.model_dir, a.adapter, prompt_text(INFERENCE_PROMPT),
                                blocked={}, diagnostic=True)
         lock_outputs(out, recs)
         result, details = diagnostic_summary(recs, originals)
@@ -650,7 +605,6 @@ def main(argv=None):
         sub.add_argument("--batch-size", type=positive, default=1)
         sub.add_argument("--max-new-tokens", type=positive, default=4096)
         sub.add_argument("--max-prompt", type=positive, default=4096)
-        sub.add_argument("--max-evidence-tokens", type=positive, default=1024)
         sub.add_argument("--presence-penalty", type=float, default=DEFAULT_PRESENCE)
         sub.add_argument("--greedy", action="store_true")
         sub.add_argument("--legacy-diagnostic",action="store_true",help="read old V3 adapter on train/validation only")

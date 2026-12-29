@@ -10,7 +10,7 @@ from data_v3 import COUNTS, FIELDS, LABELS, sha, stable
 from evidence_report_v3 import blind_exports, collect, image_review, location, outcome
 from parse_v3 import parse_output
 from report_v3 import cache, failure, main, paired, stability
-from run_v3 import VERSION, atomic, lock_outputs, read_json
+from run_v3 import VERSION, FORMAL_PROTOCOL, atomic, lock_outputs, read_json
 from test_v3 import complete, payload, row
 
 
@@ -47,7 +47,7 @@ class V3EvaluationTests(unittest.TestCase):
         p=self.work/name
         ids=[r["case_id"] for r in self.cohorts[split]]
         config=dict(arm=arm,adapter=adapter,data=self.input,base={"tiny_fixture":True},batch_size=4,
-                    seed=seed,decoding={"do_sample":True},version=VERSION,diagnostic_adapter=False)
+                    seed=seed,decoding={"do_sample":True},version=VERSION,formal_protocol=FORMAL_PROTOCOL,diagnostic_adapter=False)
         run=dict(split=split,case_ids=ids,config=config,diagnostic=False,
                  test_freeze_sha256=sha(frozen) if frozen else None)
         atomic(p/"run.json",run)
