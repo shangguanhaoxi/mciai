@@ -39,8 +39,8 @@ PHYSICAL = {"palpation_margin", "mobility", "texture", "tenderness"}
 # "other" as automatic SFT supervision.
 WEAK_FIELDS = {"bmode": {"shape", "lobulation", "us_margin", "echo", "homogeneity", "posterior"},
                "cdfi": {"flow_presence", "abundance", "distribution", "pattern"}}
-STAGES = ("structure", "visual", "clinical", "answer", "reason")
-WEIGHTS = (0.20, 1.0, 0.5, 1.0, 0.5)
+STAGES = ("structure", "visual", "clinical", "aux_answer", "reason", "formal_answer")
+WEIGHTS = (0.20, 1.0, 0.5, 1.0, 0.5, 1.0)
 
 
 def stable(obj):
@@ -196,14 +196,23 @@ def training_refs(row, reviewed_visual=None):
     return out, provenance
 
 
-def target(row, refs, kind, rationale=None):
-    pieces, groups = [], []
-    def emit(s, group=0):
+def target_layout(row, refs, kind, rationale=None, *, supervise_reasoning=False, legacy=False):
+    """Exact continuation, character roles, and audit spans; no invented rationale.
+
+    Legacy layout is used only for offline token-boundary comparison.
+    """
+    pieces, groups, spans = [], [], {}
+    def emit(s, group=0, name=None):
+        start = len(groups)
         pieces.append(s)
         groups.extend([group] * len(s))
+        if name is not None:
+            spans[name] = (start, len(groups))
     if kind == "label":
-        emit(row["subtype"], 3)
-        return "".join(pieces), groups, False
+        emit(row["subtype"], 3, "aux_answer")
+        return "".join(pieces), groups, False, spans
+    if kind != "evidence":
+        raise ValueError("unknown training view")
     def obj(group):
         emit("{")
         for i, key in enumerate(FIELDS[group]):
@@ -212,8 +221,12 @@ def target(row, refs, kind, rationale=None):
             emit(stable(key) + ":")
             val = refs[group].get(key)
             placeholder = "" if key == "other" else ("未提供" if group == "clinical" else "无法评估")
-            emit(stable(val if val is not None else placeholder),
-                 (2 if group == "clinical" else 1) if val is not None else -1)
+            encoded = stable(val if val is not None else placeholder)
+            role = (2 if group == "clinical" else 1) if val is not None else -1
+            name = f"{group}.{key}"
+            emit(encoded[:1], role if legacy else 0, name+".open")
+            emit(encoded[1:-1], role, name+".value")
+            emit(encoded[-1:], role if legacy else 0, name+".close")
         emit("}")
     emit("<evidence>\n<visual>\n{")
     emit('"bmode":')
@@ -224,14 +237,25 @@ def target(row, refs, kind, rationale=None):
     obj("clinical")
     emit("\n</clinical>\n</evidence>\n<differential_reasoning>")
     if rationale is not None:
+        if not isinstance(rationale, str) or not rationale.strip():
+            raise ValueError("formal reasoning context cannot be empty")
         emit("\n")
-        emit(rationale, 4)
-        emit("\n</differential_reasoning>\n</think>\n<answer>")
-        emit(row["subtype"], 3)
-        emit("</answer>")
-    # No </think>, answer or EOS on the evidence-only training view unless a
-    # genuine reviewed reasoning transcript was supplied.
-    return "".join(pieces), groups, rationale is not None
+        emit(rationale, 4 if supervise_reasoning or legacy else -1, "rationale")
+        emit("\n")
+        emit("</differential_reasoning>", 0, "reason_close")
+        emit("\n")
+        emit("</think>", 0, "think_close")
+        emit("\n")
+        emit("<answer>", 0, "answer_open")
+        emit(row["subtype"], 3 if legacy else 5, "formal_answer")
+        emit("</answer>", 0, "answer_close")
+    return "".join(pieces), groups, rationale is not None, spans
+
+
+def target(row, refs, kind, rationale=None, *, supervise_reasoning=False):
+    text, roles, eos, _ = target_layout(row, refs, kind, rationale,
+                                        supervise_reasoning=supervise_reasoning)
+    return text, roles, eos
 
 
 def read_review(path, ids):
@@ -265,7 +289,7 @@ def read_review(path, ids):
     return result
 
 
-def balanced_smoke(rows):
+def balanced_smoke(rows, preferred=()):
     # Round-robin, distinct patients preferred. Annotation existence, not image
     # correctness, prioritizes boundary/flow variety for debugging.
     bins = {label: [] for label in LABELS}
@@ -282,7 +306,7 @@ def balanced_smoke(rows):
                 flow = slots.get("cdfi_flow")
                 complex_flow = int(isinstance(flow, dict) and bool(flow.get("distribution")))
                 fmt = int("palpation_margin" in fields) if pass_no == 0 else int(len(fields) <= 3)
-                return (row["patient_id"] in pids, -fmt, -complex_flow, row["case_id"])
+                return (row["patient_id"] in pids, row["case_id"] not in preferred, -fmt, -complex_flow, row["case_id"])
             chosen = min(options, key=order)
             options.remove(chosen)
             out.append(chosen)
