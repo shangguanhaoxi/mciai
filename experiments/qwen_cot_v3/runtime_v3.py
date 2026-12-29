@@ -82,12 +82,10 @@ def completion_alignment(p, row, refs, kind, rationale=None, *, supervise_reason
         covered = {pos for i in ii for pos in range(max(a,offsets[i][0]), min(b,offsets[i][1]))}
         if covered != set(range(a,b)) or any(g[i] not in allowed for i in ii):
             raise ValueError(f"required supervision lost at {name}")
-    if kind == "label":
-        check_span("aux_answer", {3})
-    elif eos:
-        check_span("formal_answer", {5})
+    if eos:
+        check_span("formal_answer", {3})
         for name in ("reason_close", "think_close", "answer_open", "answer_close"):
-            check_span(name, {0,5})  # a trusted answer may share a structural token
+            check_span(name, {0,3})  # a trusted answer may share a structural token
         if not supervise_reasoning and any(g[i] >= 0 for i in touching("rationale")):
             raise ValueError("masked reviewed context unexpectedly receives direct loss")
     if kind == "evidence" and 0 not in g:
@@ -105,7 +103,7 @@ def completion_alignment(p, row, refs, kind, rationale=None, *, supervise_reason
     if eos:
         ids = [*ids, end]
         g.append(0)
-    audit = dict(view="aux" if kind=="label" else ("formal" if eos else "prefix"),
+    audit = dict(view="formal" if eos else "prefix",
                  tokens=dict(Counter(STAGES[x] for x in g if x>=0)),
                  supervised_eos=int(eos),
                  rationale_context_tokens=len(touching("rationale")) if eos else 0,
@@ -117,12 +115,13 @@ def align_target(processor, row, prompt, max_length, kind, *, reviewed=None, loa
                  supervise_reasoning=False):
     review = reviewed or {}
     refs, origins = training_refs(row, review.get("visual"))
-    rationale = review.get("differential_reasoning") if kind == "evidence" else None
+    if kind!="evidence":
+        raise ValueError("Only the formal CoT training view is supported")
+    rationale = review.get("differential_reasoning")
     ids, g, audit = completion_alignment(processor.tokenizer, row, refs, kind, rationale,
                                           supervise_reasoning=supervise_reasoning)
     prefix, _ = native_prefix(processor, messages(input_row(row), prompt, loader(input_row(row)),
-                                                 "formal" if kind == "evidence" else "label"),
-                              thinking=(kind == "evidence"))
+                                                 "formal"), thinking=True)
     lead = prefix["input_ids"].clone()
     n = lead.numel() + len(ids)
     if n > max_length:
@@ -146,18 +145,18 @@ class TrainingViews(Dataset):
         self.supervise_reasoning = supervise_reasoning
 
     def __len__(self):
-        return 2 * len(self.rows)
+        return len(self.rows)
 
     def __getitem__(self, index):
-        row = self.rows[index // 2]
-        kind = "evidence" if index % 2 == 0 else "label"
+        row = self.rows[index]
+        kind = "evidence"
         try:
             return align_target(self.processor, row, self.prompt, self.max_length, kind,
                                 reviewed=self.reviewed.get(row["case_id"]),
                                 supervise_reasoning=self.supervise_reasoning)[0]
         except (OSError, ValueError, RuntimeError) as exc:
             detail = str(exc) if str(exc).startswith("training sequence") else type(exc).__name__
-            raise RuntimeError(f"training position {index // 2 + 1}, view {kind}: {detail}") from None
+            raise RuntimeError(f"training position {index + 1}, view {kind}: {detail}") from None
 
 
 def lora_model(base, *, rank, alpha, dropout, checkpointing=True):
@@ -201,8 +200,7 @@ def supervised_loss(model, batch, *, with_views=False):
              for i, name in enumerate(STAGES) if bool(counts[:, i].sum())}
     if with_views:
         view_stats = {}
-        for name, mask in (("formal",counts[:,5]>0),("aux",counts[:,3]>0),
-                           ("prefix",(counts[:,5]==0)&(counts[:,3]==0))):
+        for name, mask in (("formal",counts[:,3]>0),("prefix",counts[:,3]==0)):
             if bool(mask.any()):
                 view_stats[name] = dict(exams=int(mask.sum()),
                     stages={stage:[float(sums[mask,i].sum().detach()),int(counts[mask,i].sum())]
