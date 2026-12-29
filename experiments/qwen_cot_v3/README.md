@@ -1,4 +1,4 @@
-# MCIAI Qwen CoT V3 (formal)
+# MCIAI Qwen CoT V3-R1 (formal supervision repair)
 
 Independent Fold 0 experiment. V1, V2 and V3-Pilot code and weights are untouched.
 Start from the **original, locally available Qwen3.5-9B snapshot**; V3 creates a
@@ -18,29 +18,27 @@ research implementation, not a diagnostic tool.
   rewritten. Validation (79/76) is used for selection, and test (80/77)
   requires a frozen validation-run configuration. No labels, reports,
   patient/encounter IDs, gland metadata or paths enter the inference message.
-- The SFT loader creates two views per eligible examination. The first uses
-  the exact formal two-image native Thinking prefix and teaches the evidence
-  structure, verifiable outpatient spans and explicitly available weak report
-  observations. Report-derived labels are not independently verified frame
-  truth; missing or uncertain values and unverified free-text details have
-  no label loss. The sequence ends at the opening of the differential block,
-  **without** a closing Think tag, synthetic differential, class answer or
-  EOS. The second is an auxiliary label-only forward with a separate short
-  classification prompt (Thinking off, actual pathology code only, no EOS).
-  It trains the same LoRA; formal inference still generates once. The
-  auxiliary objective does not directly supervise a class code _after_
-  reasoning; the full protocol and its accuracy must be evaluated.
-- Optional train-only reviewed targets can be supplied with --reviewed-train.
-  One JSON object per line: case_id, reviewed:true, and optional visual
-  (bmode/cdfi maps of verified strings). Include differential_reasoning only
-  if genuinely human-reviewed; it requires all visual fields independently
-  supplied. Only such complete reviewed records supervise the continuation
-  and EOS inside the full formal training view. The trainer does not generate
-  reviewed reasoning or promote Pilot candidates into training.
-- The exact expanded tokenized image+text prefix is kept; the tokenizer
-  encodes the continuation separately and masks tokens straddling target
-  groups. Config records counts and loss per group. Model logs only the
-  supervised causal logits positions. Vision and base weights are frozen.
+- Two training views per exam: formal and auxiliary label. Only a nonempty,
+  independently reviewed train rationale enables the full formal target with
+  the true subtype, differential/Thinking/answer closing tags and native EOS.
+  The rationale remains in teacher-forced input but is masked by default;
+  --supervise-reasoning explicitly trains its body. Missing rationale uses a
+  prefix-only target, with no fabricated reasoning or answer/EOS.
+- Train with --reviewed-train pointing to JSONL: case_id, reviewed:true,
+  visual (all twelve independently reviewed fields), differential_reasoning.
+  Pathology stays out of model prompts; review candidate evidence and reasoning
+  before joining truth, never substitute truth into inconsistent reasoning.
+  A formal run with zero reviewed formal targets fails before model loading.
+  --boundary-only permits the separately labelled diagnostic SFT without
+  formal supervision; its adapter cannot be selected/frozen/tested.
+- The auxiliary short classification prompt still predicts the true code only
+  with Thinking disabled. Formal/aux answer losses are tracked separately.
+  Unknown field content remains masked; quotes and punctuation are structure.
+  Tokens mixing structure with one trusted semantic group are supervised,
+  while tokens touching unknown content remain masked. The old and new
+  boundaries are audited with the identical original tokenizer and text.
+  No change to vision/base weights or existing group weights. The supervised
+  logits optimization is checked against ordinary next-token CE in CPU tests.
 - Per-exam statuses distinguish EOS, protocol validity, independent answer
   validity, loop, truncation and quarantine. Earlier complete evidence
   survives a later failure. Stored token lengths by segment are estimates;
@@ -68,11 +66,28 @@ PEFT 0.22.0; use a compatible PyTorch build supporting BF16 on the GPU.
     V=experiments/qwen_cot_v3/run_v3.py
     python "$V" preflight --manifest "$MANIFEST" --splits "$SPLITS" --out "$OUT/preflight.json"
 
+First audit the tokenizer without loading model weights; example variables
+refer to private paths. The audit covers the screened train split only:
+
+    python "$V" audit-supervision --manifest "$MANIFEST" --splits "$SPLITS" --model-dir "$BASE" --out "$OUT/supervision-audit"
+
+If independently reviewed reasoning does not exist, optional base-model
+draft generation is train-only and explicitly unreviewed:
+
+    python "$V" review-drafts --manifest "$MANIFEST" --splits "$SPLITS" --model-dir "$BASE" --per-class 2 --batch-size 4 --out "$OUT/drafts"
+
+Review the actual images and initial note and record approved evidence and
+reasoning separately in REVIEWED JSONL. Drafts are not accepted as review.
+Without this review, only audit, auxiliary-label diagnosis or the separate
+--boundary-only diagnostic training are permitted. Old adapter diagnostics
+use --legacy-diagnostic and are restricted to train/validation. Compare
+--greedy --batch-size 1 vs 32 and --presence-penalty 0 vs 1.5 in separate runs.
+
 GPU training smoke checks two exams per class; no test inference occurs.
 The smoke adapter is accepted only by the train inference smoke.
 
-    python "$V" train --manifest "$MANIFEST" --splits "$SPLITS" --model-dir "$BASE" --out "$OUT/train-smoke" --smoke --epochs 1 --microbatch 1
-    python "$V" infer --manifest "$MANIFEST" --splits "$SPLITS" --model-dir "$BASE" --adapter "$OUT/train-smoke/checkpoint-01" --split train --out "$OUT/infer-smoke" --batch-size 1
+    python "$V" train --manifest "$MANIFEST" --splits "$SPLITS" --model-dir "$BASE" --reviewed-train "$REVIEWED" --out "$OUT/train-smoke" --smoke --epochs 1 --microbatch 1
+    python "$V" infer --manifest "$MANIFEST" --splits "$SPLITS" --model-dir "$BASE" --adapter "$OUT/train-smoke/checkpoint-01" --split train --out "$OUT/infer-smoke" --batch-size 1 --require-smoke-pass
 
 Start a separate full SFT from the original model (choose microbatch and
 gradient accumulation after checking GPU peak memory). The files named
@@ -80,16 +95,28 @@ checkpoint-01, checkpoint-02, etc. in **this new V3 run** are new adapters,
 unrelated to old V1. Training restarts require a new directory; interrupted
 inference resumes at the same batch boundary only if configuration matches.
 Change of seed, prompt, decoding, batch size, model or input files requires
-a new inference run. Default evaluation total generation cap is 4,192 new
+a new inference run. Default evaluation total generation cap is 4,096 new
 tokens, shared by evidence, reasoning and final answer.
 
-    python "$V" train --manifest "$MANIFEST" --splits "$SPLITS" --model-dir "$BASE" --out "$OUT/train-v3" --epochs 3 --microbatch 1 --grad-accum 8
-    ADAPTER="$OUT/train-v3/checkpoint-01" # replace with the epoch to validate
+    python "$V" train --manifest "$MANIFEST" --splits "$SPLITS" --model-dir "$BASE" --reviewed-train "$REVIEWED" --out "$OUT/train-v3-r1" --epochs 3 --microbatch 1 --grad-accum 8
+    ADAPTER="$OUT/train-v3-r1/checkpoint-01" # replace with the epoch to validate
     python "$V" infer --manifest "$MANIFEST" --splits "$SPLITS" --model-dir "$BASE" --adapter "$ADAPTER" --split validation --out "$OUT/validation-v3" --batch-size 1
     python "$V" freeze --validation-run "$OUT/validation-v3" --out "$OUT/v3-test-lock.json"
     python "$V" infer --manifest "$MANIFEST" --splits "$SPLITS" --model-dir "$BASE" --adapter "$ADAPTER" --split test --frozen "$OUT/v3-test-lock.json" --out "$OUT/test-v3" --batch-size 1
 
+The smoke gate requires at least 8/10 legal final codes, complete protocols,
+and complete evidence, with at most 2/10 loop stops; this is a pre-run
+engineering gate, not a performance claim. Zero legal answers/protocols
+prohibit candidate selection, including explicit/manual freeze.
+Outputs include supervision_audit.json, boundary_audit.csv,
+per-view training_log.json, generation_failures.csv and smoke_gate.json.
+Full 9B efficacy must still be established on held-out validation data.
+
 Optional diagnostics, separate from formal end-to-end scores:
+
+- label-diagnostic uses the exact short auxiliary prompt and complete
+  candidate token-sequence probabilities. It uses only train smoke or
+  validation, never test. For old V3, include --legacy-diagnostic.
 
 - source-diagnostic --split train is for development and --split validation
   evaluates the selected full adapter. It runs greedy S0 original, S1
