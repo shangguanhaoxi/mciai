@@ -101,7 +101,12 @@ class ContractTests(unittest.TestCase):
         self.assertNotIn(4, groups)
         at = text.index('"site":"未提供"') + len('"site":')
         self.assertEqual(groups[at:at+len('"未提供"')], [0,-1,-1,-1,0])
-        self.assertEqual(target(r, vals, "label"), ("PA", [3, 3], False))
+        with self.assertRaisesRegex(ValueError,"unknown training view"):
+            target(r, vals, "label")
+        with self.assertRaisesRegex(ValueError,"unknown prompt arm"):
+            messages(input_row(r),prompt_text(),["gray","cdfi"],"label")
+        from runtime_v3 import TrainingViews
+        self.assertEqual(len(TrainingViews([r]*233,None,"",4096,{})),233)
         self.assertFalse(training_refs({**r, "flags_json": '{"flag_multi_lesion":true}'})[0]["bmode"])
 
     def test_reviewed_no_flow_and_limited_mask(self):
@@ -316,7 +321,7 @@ class TinyQwenTests(unittest.TestCase):
             text = prompt_text()
             prefix, prefilled = prepare_prompt(p, input_row(r), text, 4096)
             self.assertTrue(prefilled)
-            for kind, required in (("evidence", {0, 1, 2}), ("label", {3})):
+            for kind, required in (("evidence", {0, 1, 2}),):
                 item, provenance = align_target(p, r, text, 4096, kind)
                 self.assertEqual(set(item["groups"].tolist()) - {-1}, required)
                 self.assertTrue(torch.all(item["labels"][item["groups"] < 0] == -100))
@@ -325,7 +330,7 @@ class TinyQwenTests(unittest.TestCase):
                     self.assertTrue(torch.equal(item["image_grid_thw"], prefix["image_grid_thw"]))
                     self.assertFalse(eos_marker(p.tokenizer) in item["input_ids"][prefix["input_ids"].numel():].tolist())
             from data_v3 import LABELS, STAGES, WEIGHTS
-            from runtime_v3 import completion_alignment
+            from runtime_v3 import completion_alignment, TrainingViews
             ref,_=training_refs(r)
             vis={g:{k:ref[g].get(k,"无法评估") if k!="other" else "" for k in FIELDS[g]} for g in ("bmode","cdfi")}
             review={"visual":vis,"differential_reasoning":"证据有限，仍需鉴别。"}
@@ -339,9 +344,16 @@ class TinyQwenTests(unittest.TestCase):
                     self.assertGreater(au["tokens"]["formal_answer"],0)
                     self.assertEqual(bool(au["tokens"].get("reason")),unmask)
             full=align_target(p,r,text,4096,"evidence",reviewed=review)[0]
-            self.assertIn(5,full["groups"].tolist())
+            self.assertIn(3,full["groups"].tolist())
             self.assertNotIn(4,full["groups"].tolist())
-            items = [align_target(p, r, text, 4096, k)[0] for k in ("evidence", "label")]+[full]
+            prefix_ds=TrainingViews([r],p,text,4096,{})
+            formal_ds=TrainingViews([r],p,text,4096,{r["case_id"]:review})
+            self.assertEqual(len(prefix_ds),1)
+            self.assertEqual(len(formal_ds),1)
+            items = [prefix_ds[0],formal_ds[0]]
+            self.assertNotIn(3,items[0]["groups"].tolist())
+            self.assertIn(3,items[1]["groups"].tolist())
+            self.assertTrue(torch.equal(items[1]["input_ids"],full["input_ids"]))
             bb = collate(items, p.tokenizer.pad_token_id)
             optim = torch.optim.AdamW([x for x in model.parameters() if x.requires_grad], lr=1e-3)
             loss, stats = supervised_loss(model, bb)
@@ -363,7 +375,7 @@ class TinyQwenTests(unittest.TestCase):
             self.assertTrue(torch.allclose(loss.detach(),reference,rtol=1e-4,atol=1e-5))
             # Isolated formal answer gradients through selected logits.
             isolated=collate([full],p.tokenizer.pad_token_id)
-            isolated["labels"]=isolated["labels"].masked_fill(isolated["groups"]!=5,-100)
+            isolated["labels"]=isolated["labels"].masked_fill(isolated["groups"]!=3,-100)
             isolated["groups"]=isolated["groups"].masked_fill(isolated["labels"]==-100,-1)
             ans_loss,_=supervised_loss(model,isolated)
             ans_loss.backward()
@@ -380,8 +392,9 @@ class TinyQwenTests(unittest.TestCase):
             eos_loss.backward()
             self.assertTrue(any(x.grad is not None and x.grad.abs().sum()>0 for x in model.parameters() if x.requires_grad))
             model.zero_grad(set_to_none=True)
-            self.assertTrue({"visual", "clinical", "aux_answer", "structure"} <= stats.keys())
+            self.assertTrue({"visual", "clinical", "formal_answer", "structure"} <= stats.keys())
             self.assertNotIn("reason", stats)
+            self.assertNotIn("aux_answer",stats)
             loss.backward()
             self.assertTrue(any(x.grad is not None and x.grad.abs().sum() > 0 for x in model.parameters() if x.requires_grad))
             self.assertTrue(all(x.grad is None for x in model.parameters() if not x.requires_grad))
