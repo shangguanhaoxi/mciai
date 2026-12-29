@@ -8,7 +8,7 @@ import torch
 from torch.nn import functional as F
 from torch.utils.data import Dataset
 
-from data_v3 import STAGES, WEIGHTS, input_row, messages, target, training_refs
+from data_v3 import STAGES, WEIGHTS, input_row, messages, target_layout, training_refs
 from generation import SAMPLE, TokenMonitor, presence_scores
 from model_data import SEQ, collate, image_pair, preprocess
 from parse_v3 import parse_output, segment_lengths, unique_block
@@ -46,40 +46,84 @@ def eos_marker(p):
     return token
 
 
-def align_target(processor, row, prompt, max_length, kind, *, reviewed=None, loader=image_pair):
-    review = reviewed or {}
-    refs, origins = training_refs(row, review.get("visual"))
-    rationale = review.get("differential_reasoning") if kind == "evidence" else None
-    text, chars, eos = target(row, refs, kind, rationale)
-    prefix, _ = native_prefix(processor, messages(input_row(row), prompt, loader(input_row(row)),
-                                                 "formal" if kind == "evidence" else "label"),
-                              thinking=(kind == "evidence"))
-    p = processor.tokenizer
-    lead = prefix["input_ids"].clone()
+def roles_for_offsets(chars, offsets, *, legacy=False):
+    """Keep structural + one trusted semantic role; never unmask unknown content."""
+    result = []
+    for a, b in offsets:
+        roles = set(chars[a:b])
+        semantic = roles - {0}
+        if not roles or -1 in roles or len(semantic) > 1 or (legacy and len(roles) != 1):
+            result.append(-1)
+        else:
+            result.append(next(iter(semantic)) if semantic else 0)
+    return result
+
+
+def completion_alignment(p, row, refs, kind, rationale=None, *, supervise_reasoning=False):
+    text, chars, eos, spans = target_layout(row, refs, kind, rationale,
+                                           supervise_reasoning=supervise_reasoning)
     if not p.is_fast:
         raise ValueError("training requires tokenizer offset mapping")
     m = p(text, add_special_tokens=False, return_offsets_mapping=True)
-    ids = m["input_ids"]
+    ids, offsets = m["input_ids"], m["offset_mapping"]
     if not ids or text_decode(p, ids) != text:
         raise ValueError("completion does not round-trip through native tokenizer")
-    # Append continuation tokens to exactly the expanded image+assistant prefix
-    # that generate() sees. Do not re-tokenize or alter the prefix boundary.
-    # Mask every token that spans mixed roles (even structure + field content).
-    g = []
-    for a, b in m["offset_mapping"]:
-        roles = set(chars[a:b])
-        g.append(next(iter(roles)) if len(roles) == 1 else -1)
+    g = roles_for_offsets(chars, offsets)
+    old_text, old_chars, _, _ = target_layout(row, refs, kind, rationale, legacy=True)
+    if old_text != text:
+        raise AssertionError("boundary correction must not change target text")
+    old = roles_for_offsets(old_chars, offsets, legacy=True)
+    def touching(name):
+        a,b = spans[name]
+        return [i for i,(l,r) in enumerate(offsets) if l < b and r > a]
+    def check_span(name, allowed):
+        a,b = spans[name]
+        ii = touching(name)
+        covered = {pos for i in ii for pos in range(max(a,offsets[i][0]), min(b,offsets[i][1]))}
+        if covered != set(range(a,b)) or any(g[i] not in allowed for i in ii):
+            raise ValueError(f"required supervision lost at {name}")
+    if kind == "label":
+        check_span("aux_answer", {3})
+    elif eos:
+        check_span("formal_answer", {5})
+        for name in ("reason_close", "think_close", "answer_open", "answer_close"):
+            check_span(name, {0,5})  # a trusted answer may share a structural token
+        if not supervise_reasoning and any(g[i] >= 0 for i in touching("rationale")):
+            raise ValueError("masked reviewed context unexpectedly receives direct loss")
     if kind == "evidence" and 0 not in g:
         raise ValueError("evidence structure lost tokenizer alignment")
-    if kind == "label" or rationale is not None:
-        if 3 not in g:
-            raise ValueError("true label lost tokenizer alignment")
+    boundary = []
+    for name in spans:
+        if name.endswith((".open", ".close")):
+            ii = touching(name)
+            boundary.append(dict(boundary=name, tokens=len(ii),
+                                 old_supervised=sum(old[i]>=0 for i in ii),
+                                 new_supervised=sum(g[i]>=0 for i in ii)))
     end = eos_marker(p)
     if end in ids:
         raise ValueError("a target unexpectedly contains an embedded end token")
     if eos:
         ids = [*ids, end]
         g.append(0)
+    audit = dict(view="aux" if kind=="label" else ("formal" if eos else "prefix"),
+                 tokens=dict(Counter(STAGES[x] for x in g if x>=0)),
+                 supervised_eos=int(eos),
+                 rationale_context_tokens=len(touching("rationale")) if eos else 0,
+                 boundaries=boundary, continuation_tokens=len(ids))
+    return ids, g, audit
+
+
+def align_target(processor, row, prompt, max_length, kind, *, reviewed=None, loader=image_pair,
+                 supervise_reasoning=False):
+    review = reviewed or {}
+    refs, origins = training_refs(row, review.get("visual"))
+    rationale = review.get("differential_reasoning") if kind == "evidence" else None
+    ids, g, audit = completion_alignment(processor.tokenizer, row, refs, kind, rationale,
+                                          supervise_reasoning=supervise_reasoning)
+    prefix, _ = native_prefix(processor, messages(input_row(row), prompt, loader(input_row(row)),
+                                                 "formal" if kind == "evidence" else "label"),
+                              thinking=(kind == "evidence"))
+    lead = prefix["input_ids"].clone()
     n = lead.numel() + len(ids)
     if n > max_length:
         raise ValueError(f"training sequence of {n} tokens exceeds --max-length={max_length}; not truncated")
@@ -96,9 +140,10 @@ def align_target(processor, row, prompt, max_length, kind, *, reviewed=None, loa
 
 
 class TrainingViews(Dataset):
-    def __init__(self, rows, processor, prompt, max_length, reviewed):
+    def __init__(self, rows, processor, prompt, max_length, reviewed, *, supervise_reasoning=False):
         self.rows, self.processor, self.prompt = rows, processor, prompt
         self.max_length, self.reviewed = max_length, reviewed
+        self.supervise_reasoning = supervise_reasoning
 
     def __len__(self):
         return 2 * len(self.rows)
@@ -108,7 +153,8 @@ class TrainingViews(Dataset):
         kind = "evidence" if index % 2 == 0 else "label"
         try:
             return align_target(self.processor, row, self.prompt, self.max_length, kind,
-                                reviewed=self.reviewed.get(row["case_id"]))[0]
+                                reviewed=self.reviewed.get(row["case_id"]),
+                                supervise_reasoning=self.supervise_reasoning)[0]
         except (OSError, ValueError, RuntimeError) as exc:
             detail = str(exc) if str(exc).startswith("training sequence") else type(exc).__name__
             raise RuntimeError(f"training position {index // 2 + 1}, view {kind}: {detail}") from None
@@ -130,7 +176,7 @@ def lora_model(base, *, rank, alpha, dropout, checkpointing=True):
     return model, names, targets
 
 
-def supervised_loss(model, batch):
+def supervised_loss(model, batch, *, with_views=False):
     """Compute causal loss only on positions with an actual target token."""
     labels, groups = batch["labels"][:, 1:], batch["groups"][:, 1:]
     selected = labels.ne(-100)
@@ -153,6 +199,16 @@ def supervised_loss(model, batch):
     loss = ((w * means).sum(1) / w.sum(1)).mean()
     stats = {name: [float(sums[:, i].sum().detach()), int(counts[:, i].sum())]
              for i, name in enumerate(STAGES) if bool(counts[:, i].sum())}
+    if with_views:
+        view_stats = {}
+        for name, mask in (("formal",counts[:,5]>0),("aux",counts[:,3]>0),
+                           ("prefix",(counts[:,5]==0)&(counts[:,3]==0))):
+            if bool(mask.any()):
+                view_stats[name] = dict(exams=int(mask.sum()),
+                    stages={stage:[float(sums[mask,i].sum().detach()),int(counts[mask,i].sum())]
+                            for i,stage in enumerate(STAGES) if bool(counts[mask,i].sum())},
+                    supervised_eos=int(mask.sum()) if name=="formal" else 0)
+        return loss, stats, view_stats
     return loss, stats
 
 
