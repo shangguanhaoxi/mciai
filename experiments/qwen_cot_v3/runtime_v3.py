@@ -1,0 +1,257 @@
+"""Official processor, real multimodal token alignment, fresh LoRA, and batched generation."""
+from __future__ import annotations
+
+from collections import Counter
+from time import perf_counter
+
+import torch
+from torch.nn import functional as F
+from torch.utils.data import Dataset
+
+from data_v3 import STAGES, WEIGHTS, input_row, messages, target, training_refs
+from generation import SAMPLE, TokenMonitor, presence_scores
+from model_data import SEQ, collate, image_pair, preprocess
+from parse_v3 import parse_output, segment_lengths, unique_block
+
+
+def text_decode(tokenizer, ids):
+    return tokenizer.decode(ids, skip_special_tokens=False, clean_up_tokenization_spaces=False)
+
+
+def native_prefix(processor, msgs, *, thinking):
+    rendered = processor.apply_chat_template(msgs, tokenize=False, add_generation_prompt=True,
+                                             enable_thinking=thinking)
+    marker = "<|im_start|>assistant"
+    at = rendered.rfind(marker)
+    if at < 0:
+        raise ValueError("cannot find the native assistant generation prefix")
+    suffix = rendered[at:]
+    prefilled = suffix.rstrip().endswith("<think>")
+    if thinking != prefilled:
+        raise ValueError("unexpected native Thinking prefix; verify the official template")
+    item = preprocess(processor, msgs, generate=True, thinking=thinking)
+    p = processor.tokenizer
+    suffix_ids = p.encode(suffix, add_special_tokens=False)
+    ids = item["input_ids"][0]
+    if not suffix_ids or len(suffix_ids) > ids.numel() or ids[-len(suffix_ids):].tolist() != suffix_ids:
+        raise ValueError("rendered assistant prefix differs from multimodal token suffix")
+    return {k: v.squeeze(0) if k in SEQ else v for k, v in item.items()}, prefilled
+
+
+def eos_marker(p):
+    s = "<|im_end|>"
+    token = p.convert_tokens_to_ids(s)
+    if not isinstance(token, int) or p.convert_ids_to_tokens(token) != s:
+        raise ValueError("expected native assistant termination token")
+    return token
+
+
+def align_target(processor, row, prompt, max_length, kind, *, reviewed=None, loader=image_pair):
+    review = reviewed or {}
+    refs, origins = training_refs(row, review.get("visual"))
+    rationale = review.get("differential_reasoning") if kind == "evidence" else None
+    text, chars, eos = target(row, refs, kind, rationale)
+    prefix, _ = native_prefix(processor, messages(input_row(row), prompt, loader(input_row(row)),
+                                                 "formal" if kind == "evidence" else "label"),
+                              thinking=(kind == "evidence"))
+    p = processor.tokenizer
+    lead = prefix["input_ids"].clone()
+    if not p.is_fast:
+        raise ValueError("training requires tokenizer offset mapping")
+    m = p(text, add_special_tokens=False, return_offsets_mapping=True)
+    ids = m["input_ids"]
+    if not ids or text_decode(p, ids) != text:
+        raise ValueError("completion does not round-trip through native tokenizer")
+    # Append continuation tokens to exactly the expanded image+assistant prefix
+    # that generate() sees. Do not re-tokenize or alter the prefix boundary.
+    # Mask every token that spans mixed roles (even structure + field content).
+    g = []
+    for a, b in m["offset_mapping"]:
+        roles = set(chars[a:b])
+        g.append(next(iter(roles)) if len(roles) == 1 else -1)
+    if kind == "evidence" and 0 not in g:
+        raise ValueError("evidence structure lost tokenizer alignment")
+    if kind == "label" or rationale is not None:
+        if 3 not in g:
+            raise ValueError("true label lost tokenizer alignment")
+    end = eos_marker(p)
+    if end in ids:
+        raise ValueError("a target unexpectedly contains an embedded end token")
+    if eos:
+        ids = [*ids, end]
+        g.append(0)
+    n = lead.numel() + len(ids)
+    if n > max_length:
+        raise ValueError(f"training sequence of {n} tokens exceeds --max-length={max_length}; not truncated")
+    for k in list(prefix):
+        if k in SEQ:
+            new = ids if k == "input_ids" else [1 if k == "attention_mask" else 0] * len(ids)
+            prefix[k] = torch.cat([prefix[k], prefix[k].new_tensor(new)])
+    if not torch.equal(lead, prefix["input_ids"][:lead.numel()]):
+        raise AssertionError("multimodal training prefix was mutated")
+    groups = torch.tensor([-1] * lead.numel() + g, dtype=torch.long)
+    prefix["groups"] = groups
+    prefix["labels"] = prefix["input_ids"].masked_fill(groups < 0, -100)
+    return prefix, origins
+
+
+class TrainingViews(Dataset):
+    def __init__(self, rows, processor, prompt, max_length, reviewed):
+        self.rows, self.processor, self.prompt = rows, processor, prompt
+        self.max_length, self.reviewed = max_length, reviewed
+
+    def __len__(self):
+        return 2 * len(self.rows)
+
+    def __getitem__(self, index):
+        row = self.rows[index // 2]
+        kind = "evidence" if index % 2 == 0 else "label"
+        try:
+            return align_target(self.processor, row, self.prompt, self.max_length, kind,
+                                reviewed=self.reviewed.get(row["case_id"]))[0]
+        except (OSError, ValueError, RuntimeError) as exc:
+            detail = str(exc) if str(exc).startswith("training sequence") else type(exc).__name__
+            raise RuntimeError(f"training position {index // 2 + 1}, view {kind}: {detail}") from None
+
+
+def lora_model(base, *, rank, alpha, dropout, checkpointing=True):
+    from peft import LoraConfig, get_peft_model
+    from model_utils import find_language_linear_targets
+    targets = find_language_linear_targets(base, "bf16_lora")
+    base.requires_grad_(False)
+    model = get_peft_model(base, LoraConfig(r=rank, lora_alpha=alpha, lora_dropout=dropout,
+                                          bias="none", target_modules=targets, task_type="CAUSAL_LM"))
+    if checkpointing:
+        model.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False})
+        model.config.use_cache = False
+    names = [name for name, p in model.named_parameters() if p.requires_grad]
+    if not names or any("lora_" not in name or "language_model" not in name or "visual" in name for name in names):
+        raise ValueError("trainable parameters outside the approved language-only LoRA")
+    return model, names, targets
+
+
+def supervised_loss(model, batch):
+    """Compute causal loss only on positions with an actual target token."""
+    labels, groups = batch["labels"][:, 1:], batch["groups"][:, 1:]
+    selected = labels.ne(-100)
+    if not bool(selected.any(1).all()):
+        raise ValueError("training view without supervised tokens")
+    pos = selected.any(0).nonzero().flatten()  # positions of causal predictors, not target IDs
+    labels, groups = labels[:, pos], groups[:, pos]
+    selected = labels.ne(-100)
+    inputs = {k: v for k, v in batch.items() if k not in ("labels", "groups")}
+    logits = model(**inputs, logits_to_keep=pos, use_cache=False).logits
+    if logits.shape[:2] != labels.shape:
+        raise RuntimeError("model did not honor the supervised predictor positions")
+    ce = F.cross_entropy(logits[selected].float(), labels[selected], reduction="none")
+    bidx = selected.nonzero()[:, 0]
+    gidx = groups[selected]
+    sums = ce.new_zeros((labels.shape[0], len(STAGES))).index_put_((bidx, gidx), ce, accumulate=True)
+    counts = ce.new_zeros(sums.shape).index_put_((bidx, gidx), torch.ones_like(ce), accumulate=True)
+    w = counts.gt(0) * ce.new_tensor(WEIGHTS)
+    means = sums / counts.clamp_min(1)
+    loss = ((w * means).sum(1) / w.sum(1)).mean()
+    stats = {name: [float(sums[:, i].sum().detach()), int(counts[:, i].sum())]
+             for i, name in enumerate(STAGES) if bool(counts[:, i].sum())}
+    return loss, stats
+
+
+def prepare_prompt(processor, row, prompt, max_prompt, *, arm="formal", loader=image_pair):
+    item, prefilled = native_prefix(processor, messages(row, prompt, loader(row), arm), thinking=True)
+    if item["input_ids"].numel() > max_prompt:
+        raise ValueError("native image+text prompt exceeds max_prompt; no truncation")
+    return item, prefilled
+
+
+def generate_batch(model, processor, packed, *, arm, cap, penalty, loop_cfg, greedy=False,
+                   evidence_stop=False, test_logits_processor=None):
+    """Call generate exactly once; stop repetition/evidence at row granularity."""
+    from transformers import GenerationConfig, LogitsProcessor, LogitsProcessorList, StoppingCriteria, StoppingCriteriaList
+    p = processor.tokenizer
+    eos = model.generation_config.eos_token_id
+    eos = sorted(set(([eos] if isinstance(eos, int) else list(eos or [])) + [eos_marker(p)]))
+    pad = p.pad_token_id
+    if pad is None:
+        raise ValueError("official processor must supply padding token")
+    device = model.get_input_embeddings().weight.device
+    batch = {k: v.to(device) for k, v in collate([item for item, _ in packed], pad, left=True).items()}
+    width = batch["input_ids"].shape[-1]
+    monitor = TokenMonitor(len(packed), width, eos, loop_cfg)
+    stopped = [None] * len(packed)
+    last_check = 0
+
+    class Stop(StoppingCriteria):
+        def __call__(self, input_ids, scores, **kwargs):
+            nonlocal last_check
+            hits = monitor.scan(input_ids)
+            step = input_ids.shape[-1] - width
+            if not evidence_stop:
+                return hits
+            if step >= last_check + 8:
+                suffix = input_ids[:, width:].tolist()
+                for i, ids in enumerate(suffix):
+                    if stopped[i] is None and not monitor.ended[i] and not monitor.scanners[i].hit:
+                        text = text_decode(p, ids)
+                        if unique_block(text.split("</think>", 1)[0], "evidence") is not None:
+                            stopped[i] = step
+                            monitor.ended[i] = True
+                last_check = step
+            return hits | torch.tensor([at is not None for at in stopped], device=input_ids.device)
+
+    class Presence(LogitsProcessor):
+        def __call__(self, ids, scores):
+            return presence_scores(ids, scores, width, penalty)
+
+    sampling = {"do_sample": False} if greedy else SAMPLE
+    cfg = GenerationConfig(**sampling, eos_token_id=eos, pad_token_id=pad, num_beams=1,
+                           max_new_tokens=cap, use_cache=True, return_dict_in_generate=False)
+    processors = [Presence()]
+    if test_logits_processor is not None:  # injected only by the tiny CPU test
+        processors.append(test_logits_processor)
+    if device.type == 'cuda':
+        torch.cuda.reset_peak_memory_stats(device)
+    start = perf_counter()
+    with torch.inference_mode():
+        output = model.generate(**batch, generation_config=cfg,
+                                logits_processor=LogitsProcessorList(processors),
+                                stopping_criteria=StoppingCriteriaList([Stop()]))
+    monitor.scan(output, final=True)
+    seconds = perf_counter() - start
+    peak = torch.cuda.max_memory_allocated(device) / (1024**2) if device.type == "cuda" else None
+    device_name = torch.cuda.get_device_name(device) if device.type == "cuda" else "CPU"
+    result = []
+    for i, ids in enumerate(output[:, width:].tolist()):
+        end = next((j for j, token in enumerate(ids) if token in eos), None)
+        hit = monitor.scanners[i].hit
+        if hit:
+            observed = ids[:monitor.notified[i]]
+            effective = observed[:hit["halt_at_token"]]
+            hit = {**hit, "notified_at_step": monitor.notified[i]}
+            finish = "loop"
+        elif stopped[i] is not None:
+            observed = effective = ids[:stopped[i]]
+            finish = "evidence_stop"
+        elif end is not None:
+            observed, effective, finish = ids[:end + 1], ids[:end], "eos"
+        else:
+            observed = effective = ids
+            finish = "max_new_tokens" if len(ids) == cap else "unexpected_stop"
+        suffix = text_decode(p, effective)
+        raw = text_decode(p, observed)
+        prefilled = packed[i][1]
+        parsed = parse_output(suffix, prefilled=prefilled, finish_reason=finish, arm=arm)
+        result.append(dict(parsed=parsed, raw_generation=raw, generated_token_ids=observed,
+                           generated_tokens=len(observed), finish_reason=finish, prefilled=prefilled,
+                           eos_token_ids=eos, pad_token_id=pad, loop=hit, batch_seconds=seconds,
+                           peak_allocated_mib=peak, device_name=device_name,
+                           stage_token_lengths_approx=segment_lengths(p, suffix, prefilled, arm)))
+    return result
+
+
+def token_audit(ds):
+    counts, lengths = Counter(), []
+    for i in range(len(ds)):
+        item = ds[i]
+        lengths.append(item["input_ids"].numel())
+        counts.update(STAGES[g] for g in item["groups"].tolist() if g >= 0)
+    return {"tokens": dict(counts), "min_length": min(lengths), "max_length": max(lengths)}

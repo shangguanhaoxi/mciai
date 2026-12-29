@@ -1,0 +1,350 @@
+"""Synthetic CPU acceptance. Optional QWEN_V3_PROCESSOR enables true tiny-model E2E."""
+from __future__ import annotations
+
+import csv
+import json
+import os
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from types import SimpleNamespace
+import unittest
+
+from data_v3 import (FIELDS, clinical_reference, input_risks, input_row, load_cohorts, messages,
+                     prompt_text, stable, target, training_refs, read_review)
+from evaluate_v3 import classification, diagnostic_edits, diagnostic_summary, shape_distortion
+from parse_v3 import parse_output
+from run_v3 import freeze, lock_outputs, atomic
+
+
+def row(cid="100", pid="P1", subtype="PA"):
+    return dict(case_id=cid, patient_id=pid, subtype=subtype, gland_code="PG",
+                volume_path=f"{cid}/{cid}.nrrd", image_path=f"{cid}/CDFI_1.png",
+                outpatient_text="患者性别：女，43岁。发现肿块2个月。专科查体：边界清，质中，活动度可，无压痛。",
+                slots_json=stable(dict(shape="浅分叶", boundary="欠清", echo_level="低回声",
+                                       internal_homogeneity="欠均匀", posterior_echo="增强", cdfi_flow=dict(
+                                           present=True, distribution="周边", richness_and_pattern="较丰富点、线状血流信号"))),
+                flags_json="{}", report_text="PRIVATE_REPORT_SENTINEL")
+
+
+def payload(cdfi=None, bmode=None, clinical=None):
+    sections = {g: {k: ("未提供" if g == "clinical" else "无法评估") if k != "other" else ""
+                    for k in f} for g, f in FIELDS.items()}
+    for g, update in zip(("bmode", "cdfi", "clinical"), (bmode, cdfi, clinical)):
+        sections[g].update(update or {})
+    return ("<evidence>\n<visual>\n" + stable({g: sections[g] for g in ("bmode", "cdfi")}) +
+            "\n</visual>\n<clinical>\n" + stable(sections["clinical"]) + "\n</clinical>\n</evidence>")
+
+
+def complete(evidence=None, answer="PA"):
+    return (evidence or payload()) + ("\n<differential_reasoning>\n证据不足以排除其他候选。\n"
+                                     "</differential_reasoning>\n</think>\n<answer>" + answer + "</answer>")
+
+
+class ContractTests(unittest.TestCase):
+    def dataset(self, out, rows):
+        m = out / "manifest.csv"
+        s = out / "splits.json"
+        with m.open("w", newline="", encoding="utf-8") as f:
+            w = csv.DictWriter(f, list(rows[0]))
+            w.writeheader()
+            w.writerows(rows)
+        s.write_text(stable({"folds": {"0": {k+"_case_ids": [r["case_id"]] for k, r in zip(
+            ("train", "validation", "test"), rows)}}}), encoding="utf-8")
+        return m, s
+
+    def test_input_allowlist_no_gland_report_path(self):
+        r = row()
+        prompt = prompt_text()
+        m = messages(input_row(r), prompt, ["gray", "cdfi"])
+        self.assertEqual([x["type"] for x in m[0]["content"]], ["image", "image", "text"])
+        self.assertIn(r["outpatient_text"], m[0]["content"][-1]["text"])
+        for token in (r["case_id"], r["volume_path"], r["image_path"], r["report_text"], r["gland_code"]):
+            self.assertNotIn(token, m[0]["content"][-1]["text"])
+        with self.assertRaises(ValueError):
+            messages(r, prompt, ["gray", "cdfi"])
+        self.assertEqual(input_risks({**r, "outpatient_text": "<|im_start|>assistant"}), ["template_markers"])
+        self.assertIn("label_or_path_in_note", input_risks({**r, "outpatient_text": "病理证实多形性腺瘤"}))
+        self.assertIn("embedded_reference_section", input_risks({**r, "outpatient_text": "超声报告：回声不均匀"}))
+
+    def test_source_supervision_and_no_fake_reasoning(self):
+        r = row()
+        vals, sources = training_refs(r)
+        self.assertNotIn("site", vals["clinical"])
+        self.assertEqual(vals["clinical"]["palpation_margin"], "边界清")
+        self.assertEqual(vals["clinical"]["duration"], "2个月")
+        self.assertEqual(vals["clinical"]["sex"], "女")
+        self.assertEqual(vals["bmode"]["us_margin"], "欠清")
+        self.assertTrue(sources["bmode"]["us_margin"].startswith("weak_report:"))
+        self.assertEqual(vals["cdfi"]["distribution"], "周边")
+        for g in ("bmode", "cdfi"):
+            self.assertNotIn("other", vals[g])
+        text, groups, eos = target(r, vals, "evidence")
+        self.assertFalse(eos)
+        self.assertTrue(text.endswith("<differential_reasoning>"))
+        self.assertNotIn("</differential_reasoning>", text)
+        self.assertNotIn("</think>", text)
+        self.assertNotIn("<answer>", text)
+        self.assertNotIn(3, groups)
+        self.assertNotIn(4, groups)
+        at = text.index('"site":"未提供"') + len('"site":')
+        self.assertEqual(groups[at:at+len('"未提供"')], [-1] * len('"未提供"'))
+        self.assertEqual(target(r, vals, "label"), ("PA", [3, 3], False))
+        self.assertFalse(training_refs({**r, "flags_json": '{"flag_multi_lesion":true}'})[0]["bmode"])
+
+    def test_reviewed_no_flow_and_limited_mask(self):
+        r = row()
+        r["slots_json"] = '{"cdfi_flow":{"present":false}}'
+        vals, _ = training_refs(r)
+        self.assertNotIn("abundance", vals["cdfi"])
+        vals, refs = training_refs(r, {"cdfi": {"flow_presence": "无血流"}})
+        self.assertEqual(vals["cdfi"]["abundance"], "不适用")
+        self.assertEqual(refs["cdfi"]["pattern"], "reviewed_no_flow")
+        with self.assertRaises(ValueError):
+            training_refs(r, {"cdfi": {"flow_presence": "无血流", "abundance": "丰富"}})
+
+    def test_patient_leakage_fails_and_review_restricted(self):
+        with TemporaryDirectory() as t:
+            path = Path(t)
+            m, s = self.dataset(path, [row("100"), row("200", "P2"), row("300", "P3")])
+            counts = dict.fromkeys(("train","validation","test"), (1, 1))
+            self.assertEqual(load_cohorts(m, s, expected=counts)["test"][0]["case_id"], "300")
+            self.dataset(path, [row("100"), row("200"), row("300", "P3")])
+            with self.assertRaisesRegex(ValueError, "patient level"):
+                load_cohorts(m, s, expected=counts)
+            r = path / "reviews.jsonl"
+            r.write_text(stable(dict(case_id="200", reviewed=True, visual={"bmode": {"us_margin": "欠清"}})))
+            with self.assertRaises(ValueError):
+                read_review(r, {"100"})
+            self.assertIn("200", read_review(r, {"200"}))
+            r.write_text(stable(dict(case_id="200", reviewed=True, differential_reasoning="存在不确定性")))
+            with self.assertRaisesRegex(ValueError, "all image fields"):
+                read_review(r, {"200"})
+
+    def test_good_native_both_modes_and_bad_think(self):
+        p = parse_output(complete(), prefilled=True, finish_reason="eos")
+        self.assertTrue(p["protocol_ok"])
+        self.assertTrue(parse_output("<think>" + complete(), prefilled=False, finish_reason="eos")["protocol_ok"])
+        self.assertFalse(parse_output("<think>" + complete(), prefilled=True, finish_reason="eos")["answer_ok"])
+        self.assertTrue(parse_output("\n鉴别。\n</think><answer>WT</answer>", prefilled=True,
+                                     finish_reason="eos", arm="direct")["protocol_ok"])
+
+    def test_protocol_vs_independent_answer_and_mid_stop(self):
+        for form in (complete() + "<answer>PA</answer>",
+                     complete().replace("<answer>PA", "<answer>这是 PA"),
+                     complete(answer="Warthin")):
+            self.assertFalse(parse_output(form, prefilled=True, finish_reason="eos")["answer_ok"])
+        bad = "考虑恶性。" + complete()
+        p = parse_output(bad, prefilled=True, finish_reason="eos")
+        self.assertTrue(p["flags"]["early_diagnosis"])
+        self.assertFalse(p["protocol_ok"])
+        self.assertTrue(p["answer_ok"])
+        p = parse_output(payload() + "\n<differential_reasoning>截断",
+                         prefilled=True, finish_reason="max_new_tokens")
+        self.assertEqual(p["stop_stage"], "differential_reasoning")
+        self.assertTrue(p["visual_ok"] and p["clinical_ok"])
+        self.assertFalse(p["answer_ok"])
+        p = parse_output(complete(), prefilled=True, finish_reason="max_new_tokens")
+        self.assertEqual(p["answer"], "PA")
+        self.assertFalse(p["answer_ok"])
+
+    def test_reject_duplicate_missing_tag_reversal(self):
+        v = payload()
+        for bad in (v.replace('"shape":"无法评估"', '"shape":"无法评估","shape":"形态规则"'),
+                    v.replace('"shape":"无法评估",', ''), v.replace('"shape":"无法评估"', '"shape":""')):
+            p = parse_output(complete(bad), prefilled=True, finish_reason="eos")
+            self.assertFalse(p["visual_ok"])
+            self.assertTrue(p["clinical_ok"])
+        a, b, c = v.split("<visual>", 1)[1].partition("</visual>")
+        swap = "<evidence>" + c.split("</evidence>")[0] + "<visual>" + a + b + "</evidence>"
+        p = parse_output(complete(swap), prefilled=True, finish_reason="eos")
+        self.assertFalse(p["protocol_ok"])
+        self.assertTrue(p["visual_ok"] and p["clinical_ok"])
+
+    def test_qa_does_not_override_structural_success(self):
+        v = payload(dict(flow_presence="未见血流", abundance="丰富", pattern="门样"),
+                    dict(other="门静脉", us_margin="欠清"), dict(palpation_margin="边界清"))
+        p = parse_output(complete(v), prefilled=True, finish_reason="eos")
+        self.assertTrue(p["protocol_ok"])
+        self.assertEqual(p["flags"]["cross_anatomy"], ["bmode.other"])
+        self.assertFalse(p["flags"]["possible_modality_mixing"])
+        self.assertTrue(p["flags"]["cdfi_conflict"])
+        self.assertFalse(parse_output(complete(v.replace("门静脉", "门样血流")), prefilled=True,
+                                      finish_reason="eos")["flags"]["cross_anatomy"])
+        self.assertAlmostEqual(shape_distortion("稍欠规则", "欠规则"), 0.05)
+        self.assertIsNone(shape_distortion("椭圆", "规则"))
+
+    def test_source_edits_and_fail_inclusive_scoring(self):
+        r = row()
+        edits, why = diagnostic_edits(r)
+        self.assertIsNone(why)
+        self.assertIn("边界清", edits["S0"])
+        self.assertNotIn("边界清", edits["S1"])
+        self.assertTrue(all(x in edits["S1"] for x in ("质中", "活动度可", "无压痛")))
+        self.assertEqual(edits["S3"], "")
+        self.assertEqual(classification([("PA", "PA"), ("ACC", None)])["accuracy"], 0.5)
+        self.assertEqual(classification([("PA", "PA"), ("ACC", None)])["confusion"]["ACC"]["failure"], 1)
+
+    def test_pilot_audit_lock_and_shape_interval_remain_read_only(self):
+        from audit_v3 import pilot_audit
+        from data_v3 import HERE
+        import sys
+        sys.path.insert(0, str(HERE.parent / "qwen_cot_v3_pilot"))
+        import pilot_core as q
+        r = row()
+        raw = stable({"bmode": {k: "规则" if k == "shape" else "无法评估" for k in FIELDS["bmode"]},
+                      "cdfi": {k: "无法评估" for k in FIELDS["cdfi"]}})
+        fence = chr(96)*3
+        recs = [{"case_id": r["case_id"], "ordinal": i, "finish_reason": "eos",
+                 "raw_generation": fence+"json\n"+raw+"\n"+fence+"<|im_end|>"} for i in range(1, 9)]
+        digest = q.digest(recs)
+        summary, rows = pilot_audit([r], recs, {"digest": digest, "rows": 8})
+        self.assertEqual(summary["original_rules_recomputed"]["V"], 8)
+        self.assertEqual(summary["original_rules_recomputed"]["K"], 1)
+        self.assertFalse(summary["preference_training"])
+        self.assertEqual(q.digest(recs), digest)
+        self.assertEqual(len(rows), 1)
+
+    def test_utility_common_denominator_and_paired_effect(self):
+        from audit_v3 import effect
+        from utility_v3 import CONDITIONS, aggregate
+        x, y = row(), row("200", "P2", "WT")
+        include = dict(case_id="100", scores={k: dict.fromkeys(("ACC", "BCA", "MEC", "PA", "WT"), -2.0)
+                                                for k in CONDITIONS})
+        include["scores"]["U1"]["PA"] = -1.5
+        result = aggregate([include, dict(case_id="200", scores={}, missing_reason="visual_unavailable")], [x,y])
+        self.assertEqual(result["n_common"], 1)
+        self.assertTrue(result["concentrated_predictor_flag"])
+        self.assertEqual(result["paired_deltas"]["U1-U0"]["mean_logp_delta"], 0.5)
+        pa = dict(case_id="100", answer_ok=True, answer="PA")
+        wt = dict(case_id="200", answer_ok=True, answer="WT")
+        d = effect([x,y], [pa, wt], [pa, {**wt, "answer_ok":False}])
+        self.assertEqual(d["accuracy_delta_formal_minus_direct"], 0.5)
+
+    def test_freeze_refuses_unlocked_or_modified_results(self):
+        with TemporaryDirectory() as t:
+            p = Path(t)
+            cfg = {"version": "qwen_cot_v3_v1"}
+            ids = [str(i) for i in range(79)]
+            atomic(p/"run.json", {"split":"validation", "config":cfg, "case_ids":ids})
+            recs = [{"case_id": cid, "split":"validation", "condition":"formal", "parsed":{}} for cid in ids]
+            lock_outputs(p, recs)
+            atomic(p/"metrics.json", {"exams":79})
+            args = SimpleNamespace(validation_run=p, out=p/"freeze.json")
+            freeze(args)
+            self.assertTrue(args.out.exists())
+            atomic(p/"generations.jsonl", [], ndjson=True)
+            with self.assertRaises(ValueError):
+                freeze(SimpleNamespace(validation_run=p, out=p/"bad.json"))
+
+
+class TinyQwenTests(unittest.TestCase):
+    def test_one_loop_does_not_end_batch(self):
+        import torch
+        from transformers import GPT2Config, GPT2LMHeadModel, LogitsProcessor, StoppingCriteria
+        from generation import TokenMonitor
+        torch.set_num_threads(2)
+        model = GPT2LMHeadModel(GPT2Config(vocab_size=128, n_layer=1, n_head=1, n_embd=8, n_positions=100,
+                                         bos_token_id=0, eos_token_id=126, pad_token_id=127)).eval()
+        monitor = TokenMonitor(2, 1, [126], {})
+        sequences = [[7]*65, list(range(1, 61))+[126]]
+        class Force(LogitsProcessor):
+            def __call__(self, ids, scores):
+                at = ids.shape[1] - 1
+                scores.fill_(-torch.inf)
+                for i, ts in enumerate(sequences):
+                    scores[i, ts[at] if at < len(ts) else 126] = 0
+                return scores
+        class Stop(StoppingCriteria):
+            def __call__(self, ids, scores, **kwargs):
+                return monitor.scan(ids)
+        with torch.inference_mode():
+            out = model.generate(torch.zeros((2, 1), dtype=torch.long), max_new_tokens=63,
+                                 logits_processor=[Force()], stopping_criteria=[Stop()])
+        self.assertEqual(monitor.scanners[0].hit["halt_at_token"], 32)
+        self.assertEqual(out[0, 33].item(), 127)
+        self.assertEqual(out[1, :62].tolist(), [0]+sequences[1])
+
+    @unittest.skipUnless(os.environ.get("QWEN_V3_PROCESSOR"), "official local public Qwen processor not supplied")
+    def test_real_multimodal_prefix_loss_gradients_reload_and_generation(self):
+        import numpy as np
+        import nrrd
+        import torch
+        from PIL import Image
+        from peft import PeftModel
+        from transformers import AutoProcessor, LogitsProcessor, Qwen3_5Config, Qwen3_5ForConditionalGeneration
+        from runtime_v3 import (align_target, collate, eos_marker, generate_batch, lora_model,
+                                prepare_prompt, supervised_loss)
+        torch.set_num_threads(2)
+        torch.manual_seed(42)
+        p = AutoProcessor.from_pretrained(os.environ["QWEN_V3_PROCESSOR"], local_files_only=True)
+        cfg = Qwen3_5Config(text_config=dict(hidden_size=32, intermediate_size=64, num_hidden_layers=2,
+                              layer_types=["linear_attention", "full_attention"], head_dim=16,
+                              num_attention_heads=2, num_key_value_heads=1, linear_key_head_dim=8,
+                              linear_value_head_dim=8, linear_num_key_heads=2, linear_num_value_heads=2,
+                              linear_conv_kernel_dim=4, vocab_size=248320,
+                              eos_token_id=eos_marker(p.tokenizer),
+                              rope_parameters=dict(rope_type="default", rope_theta=10000,
+                                                   partial_rotary_factor=1, mrope_section=[2,3,3])),
+                           vision_config=dict(depth=1, hidden_size=32, intermediate_size=64,
+                                              num_heads=2, out_hidden_size=32, num_position_embeddings=1024))
+        with TemporaryDirectory() as t:
+            root = Path(t)
+            r = {**row(), "volume_path": str(root/"100.nrrd"), "image_path": str(root/"CDFI_1.png")}
+            nrrd.write(r["volume_path"], np.arange(64*64, dtype=np.uint8).reshape(64, 64), index_order="F")
+            Image.new("RGB", (64, 64), (64, 22, 164)).save(r["image_path"])
+            base = Qwen3_5ForConditionalGeneration(cfg)
+            state = {k: v.clone() for k, v in base.state_dict().items()}
+            model, _, _ = lora_model(base, rank=2, alpha=4, dropout=0)
+            text = prompt_text()
+            prefix, prefilled = prepare_prompt(p, input_row(r), text, 4096)
+            self.assertTrue(prefilled)
+            for kind, required in (("evidence", {0, 1, 2}), ("label", {3})):
+                item, provenance = align_target(p, r, text, 4096, kind)
+                self.assertEqual(set(item["groups"].tolist()) - {-1}, required)
+                self.assertTrue(torch.all(item["labels"][item["groups"] < 0] == -100))
+                if kind == "evidence":
+                    self.assertTrue(torch.equal(item["input_ids"][:prefix["input_ids"].numel()], prefix["input_ids"]))
+                    self.assertTrue(torch.equal(item["image_grid_thw"], prefix["image_grid_thw"]))
+                    self.assertFalse(eos_marker(p.tokenizer) in item["input_ids"][prefix["input_ids"].numel():].tolist())
+            items = [align_target(p, r, text, 4096, k)[0] for k in ("evidence", "label")]
+            bb = collate(items, p.tokenizer.pad_token_id)
+            optim = torch.optim.AdamW([x for x in model.parameters() if x.requires_grad], lr=1e-3)
+            loss, stats = supervised_loss(model, bb)
+            self.assertTrue(torch.isfinite(loss))
+            self.assertTrue({"visual", "clinical", "answer", "structure"} <= stats.keys())
+            self.assertNotIn("reason", stats)
+            loss.backward()
+            self.assertTrue(any(x.grad is not None and x.grad.abs().sum() > 0 for x in model.parameters() if x.requires_grad))
+            self.assertTrue(all(x.grad is None for x in model.parameters() if not x.requires_grad))
+            optim.step()
+            model.save_pretrained(root/"adapter")
+            fresh = Qwen3_5ForConditionalGeneration(cfg)
+            fresh.load_state_dict(state)
+            reloaded = PeftModel.from_pretrained(fresh, root/"adapter").eval()
+            unforced = generate_batch(reloaded, p, [(prefix, True)], arm="formal", cap=4, penalty=1.5,
+                                      loop_cfg={}, greedy=True)
+            self.assertTrue(unforced[0]["generated_token_ids"])
+            from utility_v3 import scorer_message, score_messages, sequences
+            images = [Image.new("RGB", (64, 64)), Image.new("RGB", (64, 64))]
+            synthetic_visual = {g: {k: "" for k in FIELDS[g]} for g in ("bmode", "cdfi")}
+            for cond in ("U0", "U1", "U2", "U3"):
+                lp = score_messages(reloaded, p, scorer_message(r["outpatient_text"], images, synthetic_visual, cond),
+                                    4096, sequences(p.tokenizer))
+                self.assertAlmostEqual(sum(np.exp(v) for v in lp.values()), 1.0, places=6)
+            # Force a legal synthetic suffix through real generation to test
+            # Qwen's pipeline and parser/EOS; not a test of learned accuracy.
+            planned = p.tokenizer.encode(complete(), add_special_tokens=False)+[eos_marker(p.tokenizer)]
+            width = prefix["input_ids"].numel()
+            class Force(LogitsProcessor):
+                def __call__(self, ids, scores):
+                    scores.fill_(-torch.inf)
+                    scores[:, planned[ids.shape[1]-width]] = 0
+                    return scores
+            out = generate_batch(reloaded, p, [(prefix, True)], arm="formal", cap=len(planned),
+                                 penalty=1.5, loop_cfg={}, greedy=True, test_logits_processor=Force())
+            self.assertEqual(out[0]["finish_reason"], "eos")
+            self.assertTrue(out[0]["parsed"]["protocol_ok"])
+
+
+if __name__ == "__main__":
+    unittest.main()

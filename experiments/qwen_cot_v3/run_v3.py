@@ -1,0 +1,491 @@
+#!/usr/bin/env python3
+"""Fresh Qwen3.5-9B LoRA SFT and formal single-call V3 inference."""
+from __future__ import annotations
+
+import argparse
+import fcntl
+import hashlib
+import json
+import math
+import os
+import subprocess
+from collections import Counter
+from functools import partial
+from pathlib import Path
+
+from data_v3 import (COUNTS, HERE, LABELS, PROMPT, STAGES, WEIGHTS, balanced_smoke,
+                     clinical_reference, evidence_coverage, input_risks, input_row,
+                     load_cohorts, prompt_text, read_review, sha)
+from evaluate_v3 import diagnostic_edits, diagnostic_summary, score
+from generation import DEFAULT_PRESENCE, SAMPLE, loop_config
+from parse_v3 import parse_output
+from run_cot_v1 import atomic, base_identity, dependencies, processor_metadata
+
+VERSION = "qwen_cot_v3_v1"
+KIND = "fresh_qwen_cot_v3_sft"
+
+
+def read_json(path):
+    return json.loads(Path(path).read_text(encoding="utf-8"))
+
+
+def readl(path):
+    return [json.loads(line) for line in Path(path).read_text(encoding="utf-8").splitlines() if line.strip()]
+
+
+def digest(value):
+    return hashlib.sha256(json.dumps(value, ensure_ascii=False, sort_keys=True,
+                                     separators=(",", ":")).encode()).hexdigest()
+
+
+def data_identity(a):
+    return {"manifest_sha256": sha(a.manifest), "splits_sha256": sha(a.splits), "fold": 0,
+            "exclusions_sha256": sha(a.excluded_cases) if a.excluded_cases else None}
+
+
+def code_identity():
+    roots = [HERE, HERE.parent / "qwen_cot_v1", HERE.parent / "qwen35_baseline"]
+    support = {"contract.py", "generation.py", "model_data.py", "metrics.py", "run_cot_v1.py",
+               "dual_image_io.py", "model_utils.py", "finetune_config.py"}
+    files = {f"{root.name}/{f.name}": sha(f) for root in roots for f in sorted(root.glob("*.py"))
+             if root == HERE or f.name in support}
+    return {"files": files, "commit": subprocess.check_output(
+        ["git", "-C", str(HERE), "rev-parse", "HEAD"], text=True).strip()}
+
+
+def base_signature(where):
+    meta = base_identity(where)
+    return {"small_file_sha256": meta["small"], "weight_names_and_sizes": [w[:2] for w in meta["weights"]]}
+
+
+def safe_output(path):
+    path = Path(path)
+    if path.resolve().is_relative_to(HERE.parents[1]):
+        raise ValueError("write data, model and run outputs outside the source checkout")
+    return path
+
+
+def locked_directory(out):
+    out.mkdir(parents=True, exist_ok=True)
+    f = (out / ".lock").open("a+")
+    try:
+        fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BaseException:
+        f.close()
+        raise
+    return f
+
+
+def exclusions(a, all_rows):
+    known = {r["case_id"] for r in all_rows}
+    manual = read_json(a.excluded_cases) if a.excluded_cases else {}
+    if (not isinstance(manual, dict) or not set(manual) <= known or
+        any(not isinstance(v, str) or not v.strip() for v in manual.values())):
+        raise ValueError("exclusions must map known case IDs to nonempty generic reason codes")
+    result = {}
+    for r in all_rows:
+        reasons = input_risks(r)
+        if r["case_id"] in manual:
+            reasons = [*reasons, "manual_input_quarantine"]
+        if reasons:
+            result[r["case_id"]] = reasons
+    return result
+
+
+def load_gpu(model_dir, *, adapter=None):
+    import torch
+    from peft import PeftModel
+    from transformers import AutoProcessor
+    from runtime_v3 import image_pair  # registers unchanged sibling model helpers
+    from model_utils import load_qwen_model
+    if not torch.cuda.is_available() or not torch.cuda.is_bf16_supported():
+        raise RuntimeError("actual 9B execution requires a CUDA GPU with BF16")
+    processor = AutoProcessor.from_pretrained(str(model_dir), local_files_only=True)
+    model = load_qwen_model(model_dir, "bf16_lora", training=adapter is None, force_gpu=True)
+    if adapter is not None:
+        model = PeftModel.from_pretrained(model, str(adapter), is_trainable=False, local_files_only=True).eval()
+    w = model.get_input_embeddings().weight
+    if w.device.type != "cuda" or w.dtype != torch.bfloat16:
+        raise ValueError("expected BF16 embedding weights on CUDA")
+    return processor, model
+
+
+def train(a, rows, blocked):
+    import torch
+    from torch.utils.data import DataLoader
+    from transformers import set_seed
+    from runtime_v3 import TrainingViews, collate, lora_model, supervised_loss, token_audit
+    all_ids = {r["case_id"] for r in rows}
+    review = read_review(a.reviewed_train, all_ids)
+    out = safe_output(a.out)
+    with locked_directory(out):
+        if any(p.name != ".lock" for p in out.iterdir()):
+            raise ValueError("training output must be an empty new directory; no overwrite or implicit resume")
+        selected = balanced_smoke(rows) if a.smoke else rows
+        usable = [r for r in selected if r["case_id"] not in blocked]
+        atomic(out / "input_quarantine.json", {r["case_id"]: blocked[r["case_id"]]
+                                              for r in selected if r["case_id"] in blocked})
+        if not usable or set(r["subtype"] for r in usable) != set(LABELS):
+            raise ValueError("input quarantine left fewer than five covered subtypes")
+        if not (math.isfinite(a.lr) and a.lr > 0 and math.isfinite(a.dropout) and 0 <= a.dropout < 1):
+            raise ValueError("invalid optimization parameters")
+        set_seed(a.seed)
+        info = dict(kind=KIND, version=VERSION, data=data_identity(a), base=base_signature(a.model_dir),
+                    code=code_identity(), deps=dependencies(), prompt_sha256=sha(a.prompt), smoke=a.smoke,
+                    intended_train_exams=len(selected), actual_train_exams=len(usable),
+                    actual_train_patients=len({r["patient_id"] for r in usable}),
+                    subtype_counts=dict(Counter(r["subtype"] for r in usable)),
+                    reviewed_sha256=sha(a.reviewed_train) if a.reviewed_train else None,
+                    reviewed_reasoning_exams=sum(bool(review.get(r["case_id"], {}).get("differential_reasoning")) for r in usable),
+                    supervision_coverage=evidence_coverage(usable, review), loss_weights=dict(zip(STAGES, WEIGHTS)),
+                    hyperparameters={k: getattr(a, k) for k in ("seed", "microbatch", "grad_accum", "max_length",
+                                                                "epochs", "lr", "dropout", "rank", "alpha")})
+        p, base = load_gpu(a.model_dir)
+        model, names, targets = lora_model(base, rank=a.rank, alpha=a.alpha, dropout=a.dropout)
+        ds = TrainingViews(usable, p, prompt_text(a.prompt), a.max_length, review)
+        info.update(processor=processor_metadata(p), trainable_names=names, lora_targets=targets,
+                    supervised_token_audit=token_audit(ds), optimizer="AdamW",
+                    hardware=torch.cuda.get_device_name() if model.get_input_embeddings().weight.is_cuda else "cpu")
+        atomic(out / "train_config.json", info)
+        print(json.dumps({"train_exams": len(usable), "training_views": len(ds),
+                          "token_audit": info["supervised_token_audit"]}, ensure_ascii=False), flush=True)
+        if p.tokenizer.pad_token_id is None:
+            raise ValueError("expected native padding token")
+        loader = DataLoader(ds, batch_size=a.microbatch, shuffle=True, num_workers=0,
+                            generator=torch.Generator().manual_seed(a.seed),
+                            collate_fn=partial(collate, pad_id=p.tokenizer.pad_token_id))
+        params = [x for x in model.parameters() if x.requires_grad]
+        opt = torch.optim.AdamW(params, lr=a.lr)
+        device = model.get_input_embeddings().weight.device
+        logs = []
+        for epoch in range(1, a.epochs + 1):
+            opt.zero_grad(set_to_none=True)
+            model.train()
+            ce_sums, counts = Counter(), Counter()
+            total = 0.0
+            for i, cpu in enumerate(loader):
+                b = {k: v.to(device) for k, v in cpu.items()}
+                loss, stats = supervised_loss(model, b)
+                if not torch.isfinite(loss):
+                    raise RuntimeError("nonfinite SFT loss")
+                if epoch == 1 and i == 0 and not any(n for n, stats_val in stats.items() if stats_val[1]):
+                    raise RuntimeError("no supervised tokens in first batch")
+                seen = b["labels"].shape[0]
+                chunk = min(len(ds) - (i // a.grad_accum) * a.grad_accum * a.microbatch,
+                            a.grad_accum * a.microbatch)
+                (loss * seen / chunk).backward()
+                if epoch == 1 and i == 0 and (not any(x.grad is not None for x in params) or
+                    any(x.grad is not None for x in model.parameters() if not x.requires_grad)):
+                    raise RuntimeError("unexpected gradient routing")
+                total += float(loss.detach()) * seen
+                for stage, (loss_sum, n) in stats.items():
+                    ce_sums[stage] += loss_sum
+                    counts[stage] += n
+                if (i + 1) % a.grad_accum == 0 or i + 1 == len(loader):
+                    torch.nn.utils.clip_grad_norm_(params, 1.0, error_if_nonfinite=True)
+                    opt.step()
+                    opt.zero_grad(set_to_none=True)
+                progress = {"epoch": epoch, "epochs": a.epochs, "microbatch": i + 1,
+                            "microbatches": len(loader), "loss": float(loss.detach())}
+                atomic(out / "progress.json", progress)
+                if (i + 1) % a.log_every == 0 or i + 1 == len(loader):
+                    print(json.dumps(progress), flush=True)
+            tmp = out / f"checkpoint-{epoch:02d}.partial"
+            model.save_pretrained(tmp)
+            atomic(tmp / "v3_training_identity.json", {**info, "epoch": epoch})
+            tmp.rename(out / f"checkpoint-{epoch:02d}")
+            logs.append({"epoch": epoch, "mean_loss": total / len(ds), "supervised_tokens": dict(counts),
+                         "stage_loss": {k: ce_sums[k] / n for k, n in counts.items()}})
+            atomic(out / "training_log.json", logs)
+
+
+def adapter_signature(a, *, allow_smoke=False):
+    cfg = a.adapter / "v3_training_identity.json"
+    if not cfg.is_file():
+        raise ValueError("expected a fresh V3 SFT adapter; previous experiment adapters are unsupported")
+    doc = read_json(cfg)
+    if (doc.get("version") != VERSION or doc.get("kind") != KIND or doc.get("base") != base_signature(a.model_dir)
+        or doc.get("data") != data_identity(a) or doc.get("prompt_sha256") != sha(a.prompt)
+        or (doc.get("smoke") and not allow_smoke)):
+        raise ValueError("fresh V3 adapter provenance, prompt or cohort does not match")
+    return {p.name: sha(p) for p in (cfg, a.adapter / "adapter_model.safetensors", a.adapter / "adapter_config.json")}
+
+
+def config(a, *, allow_smoke=False, arm="formal", diagnostic=False):
+    if not math.isfinite(a.presence_penalty) or a.presence_penalty < 0:
+        raise ValueError("presence penalty must be finite and nonnegative")
+    return dict(version=VERSION, base=base_signature(a.model_dir),
+                adapter=adapter_signature(a, allow_smoke=allow_smoke), data=data_identity(a),
+                code=code_identity(), deps=dependencies(), prompt_sha256=sha(a.prompt), arm=arm,
+                batch_size=a.batch_size, max_prompt=a.max_prompt, max_new_tokens=a.max_new_tokens, seed=a.seed,
+                decoding=dict(do_sample=False) if diagnostic or a.greedy else SAMPLE,
+                presence_penalty=a.presence_penalty, loop=loop_config({}),
+                input_pairing="native image pair, no gland_code or offline references")
+
+
+def initialize_run(out, run):
+    path = out / "run.json"
+    if path.exists():
+        if read_json(path) != run:
+            raise ValueError("new output directory required for any run configuration change")
+    elif any(p.name != ".lock" for p in out.iterdir()):
+        raise ValueError("refusing to adopt a non-empty untracked run directory")
+    else:
+        atomic(path, run)
+
+
+def invalid_input(reason, arm, details=None):
+    return dict(parsed=parse_output("", prefilled=False, finish_reason=reason, arm=arm),
+                raw_generation="", generated_token_ids=[], generated_tokens=0, prefilled=False,
+                finish_reason=reason, reason_codes=list(details or []))
+
+
+def generation_loop(out, entries, run, model_dir, adapter, prompt, *, blocked, diagnostic=False):
+    """Whole-batch immutable saves; deterministic restart at the same batch boundary."""
+    from transformers import set_seed
+    from runtime_v3 import generate_batch, prepare_prompt
+    cfg = run["config"]
+    raw = []
+    p = model = None
+    step = cfg["batch_size"]
+    for start in range(0, len(entries), step):
+        batch = entries[start:start + step]
+        path = out / "batches" / f"{start // step + 1:04d}.json"
+        keys = [(row["case_id"], condition) for row, condition in batch]
+        if path.exists():
+            saved = read_json(path)
+            if keys != [(r["case_id"], r["condition"]) for r in saved]:
+                raise ValueError("resume batch identity mismatch")
+        else:
+            packed, valid, saved = [], [], []
+            for i, (row, condition) in enumerate(batch):
+                base = dict(case_id=row["case_id"], condition=condition,
+                            split=run["split"], ordinal=start + i + 1, batch_index=start // step + 1)
+                saved.append(base)
+                risks = blocked.get(row["case_id"])
+                if risks:
+                    base.update(invalid_input("input_quarantine", cfg["arm"], risks))
+                    continue
+                if p is None:
+                    p, model = load_gpu(model_dir, adapter=adapter)
+                try:
+                    item = prepare_prompt(p, row, prompt, cfg["max_prompt"], arm=cfg["arm"])
+                except (OSError, ValueError) as exc:
+                    if str(exc).startswith("native image+text prompt"):
+                        base.update(invalid_input("prompt_limit", cfg["arm"]))
+                        continue
+                    # Template mismatch or corrupted image must be fixed rather than
+                    # silently counting a whole run of failed infrastructure as cases.
+                    raise RuntimeError(f"input preparation failed at ordinal {start + i + 1}") from None
+                packed.append(item)
+                valid.append(i)
+            if packed:
+                # The same entire batch (or no batch) is rerun after interruption.
+                set_seed((cfg["seed"] + start // step) % 2**32)
+                generated = generate_batch(model, p, packed, arm=cfg["arm"], cap=cfg["max_new_tokens"],
+                                           penalty=cfg["presence_penalty"], loop_cfg=cfg["loop"],
+                                           greedy=not cfg["decoding"]["do_sample"], evidence_stop=diagnostic)
+                for i, g in zip(valid, generated, strict=True):
+                    saved[i].update(g)
+            atomic(path, saved)
+        raw.extend(saved)
+        progress = {"split": run["split"], "completed": len(raw), "total": len(entries),
+                    "batch": start // step + 1, "finish_counts_in_batch": dict(Counter(r["finish_reason"] for r in saved)),
+                    "generated_tokens_in_batch": sum(r["generated_tokens"] for r in saved)}
+        atomic(out / "progress.json", progress)
+        print(json.dumps(progress, ensure_ascii=False), flush=True)
+    return raw
+
+
+def lock_outputs(out, records):
+    generation = [{k: v for k, v in r.items() if k != "parsed"} for r in records]
+    parsed = [{**r["parsed"], "case_id": r["case_id"], "split": r["split"], "condition": r["condition"]} for r in records]
+    lock_path = out / "generation_lock.json"
+    expect = {"records": len(records), "generation_digest": digest(generation), "parsed_digest": digest(parsed)}
+    if lock_path.exists():
+        if (read_json(lock_path) != expect or digest(readl(out / "generations.jsonl")) != expect["generation_digest"]
+            or digest(readl(out / "parsed.jsonl")) != expect["parsed_digest"]):
+            raise ValueError("locked generation files differ")
+    else:
+        atomic(out / "generations.jsonl", generation, ndjson=True)
+        atomic(out / "parsed.jsonl", parsed, ndjson=True)
+        atomic(lock_path, expect)
+    return generation, parsed
+
+
+def freeze(a):
+    validation = a.validation_run
+    r = read_json(validation / "run.json")
+    lock = read_json(validation / "generation_lock.json")
+    m = read_json(validation / "metrics.json")
+    if r["split"] != "validation" or r.get("diagnostic") or r["config"]["version"] != VERSION or (
+        len(r["case_ids"]) != COUNTS["validation"][0] or
+        lock["records"] != COUNTS["validation"][0] or m["exams"] != COUNTS["validation"][0]
+    ) or lock["generation_digest"] != digest(readl(validation / "generations.jsonl")) or (
+        lock["parsed_digest"] != digest(readl(validation / "parsed.jsonl"))
+    ):
+        raise ValueError("only complete, unchanged official V3 validation runs can be frozen")
+    out = safe_output(a.out)
+    if out.exists():
+        raise ValueError("freeze lock already exists; will not overwrite")
+    atomic(out, {"version": VERSION, "config": r["config"], "validation_generation": lock,
+                 "validation_metrics_sha256": sha(validation / "metrics.json"),
+                 "metrics_version": 1, "planned_test_exams": COUNTS["test"][0]})
+
+
+def infer(a, cohort, blocked):
+    if a.split == "train":
+        cohort = balanced_smoke(cohort)
+    cfg = config(a, allow_smoke=a.split == "train", arm=a.arm)
+    if a.split == "test":
+        if not a.frozen or read_json(a.frozen).get("config") != cfg:
+            raise ValueError("test requires a validation-derived freeze lock with exactly this model and configuration")
+    elif a.frozen:
+        raise ValueError("a test freeze lock is only used with --split test")
+    out = safe_output(a.out)
+    run = dict(split=a.split, config=cfg, case_ids=[r["case_id"] for r in cohort], diagnostic=False,
+               test_freeze_sha256=sha(a.frozen) if a.frozen else None)
+    with locked_directory(out):
+        initialize_run(out, run)
+        entries = [(input_row(r), a.arm) for r in cohort]
+        records = generation_loop(out, entries, run, a.model_dir, a.adapter, prompt_text(a.prompt), blocked=blocked)
+        # Pathology labels and clinical/report reference values are joined only
+        # after the entire generation and parsed records have been locked.
+        g, p = lock_outputs(out, records)
+        metrics, audits = score(cohort, g, p, arm=a.arm)
+        metrics.update(smoke=a.split == "train", split=a.split, arm=a.arm)
+        atomic(out / "audit.jsonl", audits, ndjson=True)
+        atomic(out / "metrics.json", metrics)
+        failed = [r for r in p if not r["protocol_ok"]]
+        truth = {r["case_id"]: r["subtype"] for r in cohort}
+        atomic(out / "protocol_failures.jsonl", [{k: r[k] for k in ("case_id", "split", "status", "stop_stage",
+                "normal_end", "visual_ok", "clinical_ok", "answer_ok", "answer", "evidence_structural_ok")} |
+                {"label": truth[r["case_id"]]} for r in failed], ndjson=True)
+        print(json.dumps({"split": a.split, "exams": metrics["exams"], "generation": metrics["generation"],
+                          "accuracy": metrics["classification"]["accuracy"]}, ensure_ascii=False), flush=True)
+
+
+def source_diagnostic(a, rows, blocked):
+    cfg = config(a, diagnostic=True)
+    entries, originals, excluded = [], {}, {}
+    for row in rows:
+        cid = row["case_id"]
+        if cid in blocked:
+            excluded[cid] = "input_quarantine"
+            continue
+        edits, why = diagnostic_edits(row)
+        if not edits:
+            excluded[cid] = why
+            continue
+        originals[cid] = clinical_reference(row).get("palpation_margin")
+        entries.extend(({**input_row(row), "outpatient_text": text}, k) for k, text in sorted(edits.items()))
+    if not entries:
+        raise ValueError("no eligible training cases for source intervention")
+    run = dict(split=a.split, config=cfg, diagnostic=True, eligible_exam_count=len(originals),
+               entries=[(r["case_id"], tag, digest(r["outpatient_text"])) for r, tag in entries])
+    # Canonicalize lists before comparing against JSON on a restart.
+    run = json.loads(json.dumps(run))
+    out = safe_output(a.out)
+    with locked_directory(out):
+        initialize_run(out, run)
+        recs = generation_loop(out, entries, run, a.model_dir, a.adapter, prompt_text(a.prompt),
+                               blocked={}, diagnostic=True)
+        lock_outputs(out, recs)
+        result, details = diagnostic_summary(recs, originals)
+        result["eligible_patients"] = len({r["patient_id"] for r in rows if r["case_id"] in originals})
+        result["exclusion_counts"] = dict(Counter(excluded.values()))
+        atomic(out / "diagnostic_metrics.json", result)
+        atomic(out / "diagnostic_cases.jsonl", details, ndjson=True)
+        atomic(out / "exclusions.json", excluded)
+
+
+def positive(x):
+    if int(x) < 1:
+        raise argparse.ArgumentTypeError("positive integer required")
+    return int(x)
+
+
+def main(argv=None):
+    os.umask(0o077)
+    cli = argparse.ArgumentParser(description=__doc__)
+    p = cli.add_subparsers(dest="cmd", required=True)
+    def common(sub):
+        sub.add_argument("--manifest", type=Path, required=True)
+        sub.add_argument("--splits", type=Path, required=True)
+        sub.add_argument("--excluded-cases", type=Path)
+        sub.add_argument("--out", type=Path, required=True)
+    def model(sub):
+        common(sub)
+        sub.add_argument("--model-dir", type=Path, required=True)
+        sub.add_argument("--prompt", type=Path, default=PROMPT)
+        sub.add_argument("--seed", type=int, default=42)
+    def generation(sub):
+        model(sub)
+        sub.add_argument("--adapter", type=Path, required=True)
+        sub.add_argument("--batch-size", type=positive, default=1)
+        sub.add_argument("--max-new-tokens", type=positive, default=4192)
+        sub.add_argument("--max-prompt", type=positive, default=4096)
+        sub.add_argument("--presence-penalty", type=float, default=DEFAULT_PRESENCE)
+        sub.add_argument("--greedy", action="store_true")
+    check = p.add_parser("preflight", help="cohort/schema/weak-reference audit, no weights")
+    common(check)
+    t = p.add_parser("train", help="fresh language-only BF16 LoRA")
+    model(t)
+    t.add_argument("--reviewed-train", type=Path)
+    t.add_argument("--smoke", action="store_true")
+    t.add_argument("--microbatch", type=positive, default=1)
+    t.add_argument("--grad-accum", type=positive, default=8)
+    t.add_argument("--max-length", type=positive, default=4096)
+    t.add_argument("--epochs", type=positive, default=3)
+    t.add_argument("--rank", type=positive, default=64)
+    t.add_argument("--alpha", type=positive, default=128)
+    t.add_argument("--dropout", type=float, default=0.05)
+    t.add_argument("--lr", type=float, default=1e-4)
+    t.add_argument("--log-every", type=positive, default=10)
+    i = p.add_parser("infer", help="10-exam train smoke, validation, or locked test")
+    generation(i)
+    i.add_argument("--split", required=True, choices=("train", "validation", "test"))
+    i.add_argument("--arm", choices=("formal", "direct"), default="formal")
+    i.add_argument("--frozen", type=Path)
+    d = p.add_parser("source-diagnostic", help="paired S0-S3, greedy with evidence stop")
+    generation(d)
+    d.add_argument("--split", choices=("train", "validation"), default="train")
+    f = p.add_parser("freeze", help="record completed validation configuration for a later test run")
+    f.add_argument("--validation-run", type=Path, required=True)
+    f.add_argument("--out", type=Path, required=True)
+    a = cli.parse_args(argv)
+    if a.cmd == "freeze":
+        return freeze(a)
+    if hasattr(a, "seed") and not (0 <= a.seed < 2**32):
+        cli.error("--seed must be a nonnegative 32-bit integer")
+    data = load_cohorts(a.manifest, a.splits)
+    selected = data[a.split] if a.cmd in ("infer", "source-diagnostic") else data["train"]
+    blocked = exclusions(a, [r for rows in data.values() for r in rows])
+    if a.cmd == "preflight":
+        from model_data import image_pair
+        phases = {k: {"exams": len(rows), "patients": len({r["patient_id"] for r in rows})}
+                  for k, rows in data.items()}
+        sizes = Counter()
+        for ordinal, row in enumerate(selected, 1):
+            if row["case_id"] in blocked:
+                continue
+            try:
+                a0, a1 = image_pair(input_row(row))
+            except (ValueError, OSError, RuntimeError):
+                raise ValueError(f"train image preflight failed at exam ordinal {ordinal}") from None
+            sizes[(a0.size, a1.size)] += 1
+        atomic(safe_output(a.out), dict(cohorts=phases, data=data_identity(a),
+              train_quarantine={r["case_id"]: blocked[r["case_id"]] for r in selected if r["case_id"] in blocked},
+              weak_evidence_coverage=evidence_coverage([r for r in selected if r["case_id"] not in blocked], {}),
+              train_image_sizes={str(k): v for k, v in sizes.items()},
+              note="Image pairing verified; burned-in identifying/label text requires an independent local review." ))
+    elif a.cmd == "train":
+        train(a, selected, blocked)
+    elif a.cmd == "infer":
+        infer(a, selected, blocked)
+    elif a.cmd == "source-diagnostic":
+        source_diagnostic(a, selected, blocked)
+
+
+if __name__ == "__main__":
+    main()
